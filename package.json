@@ -1,0 +1,21 @@
+{
+  "name": "omp-bots",
+  "version": "0.1.0",
+  "description": "Persistent named agents for oh-my-pi (omp): a project manager with a Markdown second brain, a cache-aware context engine and a Tern button.",
+  "license": "MIT",
+  "repository": "github:NormalTechGuy/omp-bots",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test tests/unit"
+  },
+  "omp": {
+    "extensions": ["./src/extension/index.ts"]
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "19.4.7",
+    "@types/bun": "1.4.5",
+    "typescript": "7.0.2"
+  }
+}

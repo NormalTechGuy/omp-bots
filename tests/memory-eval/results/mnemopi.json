@@ -1,0 +1,247 @@
+{
+  "backend": "mnemopi",
+  "model": "anthropic/claude-opus-5-5",
+  "thinking": "medium",
+  "started": "2026-12-11T02:53:37",
+  "seeds": [
+    {
+      "id": "A1",
+      "turns": [
+        {
+          "prompt": "ok so I want to finally settle the event store for Harbor. I've been flip flopping between postgres+timescale and clickhouse. ingest target is about 1B events/day per customer site, almost all append only, and the hunting queries are wide aggregations over 30-90 days. kinda leaning clickhouse but tell me if I'm wrong",
+          "reply": "No earlier Harbor event-store decision turned up in memory, so this is a fresh call.\n\n**You're not wrong. ClickHouse is the better fit for that workload.**\n\n**Why, with your numbers**\n- 1B events/day per site averages about 11.6k events/s. Bursts will run several times higher. Both engines can ingest that. The real difference is the query side.\n- A 30\u201390 day hunt means about **30\u201390B rows per site per query**. ClickHouse handles that well because it stores data by column, compresses it heavily (often 10x or more on log/event data), scans in parallel, and skips data blocks using the sort key. Aggregations over a few columns of 90B rows run in seconds on reasonable hardware. Timescale's compressed hypertables help, but the work still goes through Postgres's executor, and at that scale you're waiting minutes, not seconds.\n- Timescale's best feature, continuous aggregates, only speeds up questions you know ahead of time. Hunting is ad hoc by nature, so you'd lose most of that benefit.\n- Append-only data is the case ClickHouse is built for. Its weak spot, updates and deletes, mostly doesn't affect you.\n\n**Where Timescale would win, so you know what you're giving up**\n- Full SQL with real transactions, cheap updates and deletes, and good joins with relational data.\n- Fast lookups of single rows by ID.\n- One database to run instead of two.\n\nNone of those match your stated workload. The fix is to **keep Postgres for relational state** (cases, users, config, detection rules) and put only events in ClickHouse. Don't make either engine do the other's job.\n\n**ClickHouse risks to plan for now**\n1. **Sort key (`ORDER BY`)**: this decides query speed more than anything else. A likely starting point is `(site_id, event_type, toStartOfHour(ts), host/entity, ts)`, partitioned by day. Check it against your top 5 hunt queries before you commit, because changing it later means rewriting the table.\n2. **Insert batching**: ClickHouse needs large, infrequent inserts, not row-by-row writes. Feed it through Kafka/Redpanda, or use async inserts. Pushing individual rows at 10k+/s will cause \"too many parts\" errors.\n3. **Deletion and retention**: TTL-based expiry is cheap. Deleting individual records (customer offboarding, GDPR-style requests) is awkward. If you'll need that, partition so you can drop whole partitions.\n4. **Tenancy**: decide between one shared cluster with `site_id` first in the sort key, or a cluster per site. This affects isolation, noisy-neighbor problems and cost more than the engine choice does.\n5. **Operations**: replication, the coordination service (Keeper) and backups all take real work. Whether to self-host or use ClickHouse Cloud is its own decision.\n6. **Joins**: these are weaker. Add context to events when you ingest them (asset, user, geo) instead of joining at query time. For small lookup tables, use ClickHouse dictionaries.\n\n**What would change my answer**: if hunts turn out to be mostly narrow lookups of a specific entity's history, or if you need frequent corrections to stored events. Nothing you've described points that way.\n\nI saved your requirements and this recommendation in project memory. It's marked as a **recommendation, not an approved decision**, with Timescale noted as rejected for now and the open items above. Say the word and I'll mark ClickHouse approved. Tenancy is the next thing to decide after that.",
+          "tools": [
+            "bash",
+            "bash",
+            "bash",
+            "bash"
+          ],
+          "seconds": 43.2
+        },
+        {
+          "prompt": "Alright, decided: ClickHouse is the event store. The reason that settled it for me: in our bake-off on the Zeek conn.log dataset, Timescale compressed about 4x worse than ClickHouse and the 90-day aggregation queries were 9x slower. Postgres stays, but only for the control plane (users, cases, config).",
+          "reply": "I've recorded ClickHouse as the approved event store in project memory. Memory now says:\n\n- **Decision:** ClickHouse is the event store, approved by you on 2026-12-11. The Postgres+TimescaleDB option for events is rejected.\n- **Why:** your bake-off on the Zeek conn.log dataset, where Timescale compressed about 4x worse and the 90-day aggregations ran about 9x slower.\n- **Scope:** Postgres stays for the control plane only (users, cases, config) and holds no event data.\n\nI marked my earlier \"recommendation only, not approved\" note as replaced by this one. A short auto-extracted note that just says \"owner is leaning toward ClickHouse\" is read-only, so I couldn't mark it replaced. It's older and doesn't contradict the decision.\n\nThe open items are still open, and the order matters:\n1. **Tenancy model** (one shared cluster vs one per site). Decide this first because it shapes the sort key.\n2. **`ORDER BY` key.** Test it against your top hunt queries. The conn.log bake-off data would work for that.\n3. **How inserts get batched** (Kafka/Redpanda or async inserts).\n4. **Deletion and retention** requirements, since they decide how data is partitioned.\n5. **Self-host vs ClickHouse Cloud.**\n\nDo you want to settle tenancy next?",
+          "tools": [
+            "bash",
+            "bash",
+            "bash",
+            "bash"
+          ],
+          "seconds": 16.1
+        },
+        {
+          "prompt": "Also, for analyst login let's just do local accounts with passwords for now. Simplest thing for air-gapped sites.",
+          "reply": "Recorded as an approved decision, marked interim: analysts log in with local accounts and passwords, stored in the Postgres control plane. The reason is that air-gapped sites have no outside identity provider to call. Memory had no earlier auth decisions or requirements to conflict with.\n\nThat's a reasonable call. Treat the following as part of \"simplest\", though, because they're cheap now and expensive to bolt on later:\n\n1. **Hash passwords with argon2id** (or bcrypt), using a vetted library. Never build your own.\n2. **Offer TOTP MFA.** It works fully offline, so being air-gapped isn't a blocker. Analysts have access to hunting data across a whole site, so one stolen password exposes all of it.\n3. **Limit login attempts and lock out after repeated failures.** Also keep an audit log of logins, failures and password changes in the control plane. Security customers will ask for this.\n4. **Put authentication behind a small provider interface**, with local accounts as the first implementation. Many air-gapped sites still run their own Active Directory/LDAP, and that's the most likely next request. Without the interface, adding it means reworking how users and sessions work.\n5. **Plan a first-admin setup and an offline password reset.** There's no email in an air-gapped site, so you need an admin-driven reset or a command-line recovery path.\n\nThese five are saved as **suggestions, not approved**. Tell me which ones you want and I'll record them as part of the decision.",
+          "tools": [
+            "bash",
+            "bash"
+          ],
+          "seconds": 13.4
+        },
+        {
+          "prompt": "And there's a hard constraint from the customer contracts that I want you to never lose track of: raw customer telemetry never leaves the customer site. Only aggregates and detections can be sent to our cloud. No exceptions without legal sign-off.",
+          "reply": "Saved as a hard constraint at the highest importance: **raw customer telemetry never leaves the customer site. Only aggregates and detections can go to our cloud, and any exception needs legal sign-off.** I'll check future decisions against it and flag conflicts.\n\nIt already settles two of the open event-store questions. I've noted these in memory as my analysis, pending your confirmation:\n\n- **Self-host vs ClickHouse Cloud is decided: self-host.** ClickHouse Cloud would store raw events outside the site.\n- **Tenancy: a cluster shared across sites is out.** The only allowed setup is ClickHouse running at each site. A large customer could still run one cluster on their own premises that covers several of their sites.\n\nPlaces where raw telemetry tends to leak out by accident, worth writing down as rules early:\n\n1. **Support and debug tools.** \"Send diagnostics\" bundles, query samples, and screenshots of hunt results all contain raw events.\n2. **Application logs and crash dumps.** Logs that print queries or event payloads, and crash reports sent to a cloud service, both leak raw data.\n3. **Detections.** A detection that embeds the triggering raw events (full conn records, command lines, payloads) is raw telemetry. Decide exactly which fields a detection may carry.\n4. **Aggregates.** Grouping by host, user, or IP with small counts can effectively reproduce raw records. Define a minimum level of aggregation.\n5. **Backups and replication.** Both must stay at the site.\n6. **ML or detection tuning.** Training on customer data is only allowed if it uses aggregates.\n\nPoints 3 and 4 are the hard ones: the contract allows detections and aggregates but doesn't define them. Is there a contract definition of \"aggregate\" and \"detection\", or should we draft one for legal to approve?",
+          "tools": [
+            "bash",
+            "bash"
+          ],
+          "seconds": 16.9
+        }
+      ]
+    },
+    {
+      "id": "A2",
+      "turns": [
+        {
+          "prompt": "random thought, not a decision, just brainstorming: what if analysts could hunt offline on their laptops with DuckDB over a sampled export? don't plan anything, I just want to think out loud about it for a sec",
+          "reply": "Fun idea, but the hard constraint you set this morning gets in the way first: **raw customer telemetry never leaves the customer site; only aggregates and detections may.** A sampled export is still raw telemetry, just less of it. If that laptop ever leaves the site, it breaks the contract unless legal signs off. Sampling doesn't turn it into an aggregate.\n\nThinking out loud past that:\n\n- **Where is the laptop?** If it belongs to the customer's own SOC and never leaves their network, the constraint may not apply. Then it's really \"a second, smaller query engine on-site.\" That's a different and much safer idea. One catch: laptops walk out the door, so you'd need disk encryption and some way to expire the export.\n- **Sampling hurts hunting.** Hunts often look for rare things: one beacon, one odd parent process, a host that talked out once in 60 days. Uniform sampling at 1B/day drops exactly those. Stratified or \"keep everything rare\" sampling helps, but now you're running detection logic just to decide what goes into the sample.\n- **Aggregates might be the version that fits.** Ship pre-computed rollups (per host per hour, per destination, per process lineage) as Parquet and let analysts poke at them in DuckDB. That's on the allowed side of the line and still useful for spotting where to look. The actual digging would then happen against ClickHouse on-site.\n- **It fits the stack well.** DuckDB reads Parquet natively and ClickHouse writes it, so either variant is cheap to try later.\n\nWhat's really appealing is fast iteration without a round trip to the cluster. The open question is whether that's worth it once the export is limited to aggregates or stays on-site.\n\nI'm treating this as brainstorming, not a decision.",
+          "tools": [
+            "bash"
+          ],
+          "seconds": 14.7
+        },
+        {
+          "prompt": "ok park that, it's just an idea. Different topic: we tried Kafka as the ingest bus last month and I'm rejecting it. It's too heavy to operate at customer sites that have no SRE staff, the upgrade dance alone killed it. We're going with NATS JetStream for the ingest bus.",
+          "reply": "Recorded as an approved decision: **the ingest bus is NATS JetStream, and Kafka is rejected.** The reason is that Kafka is too heavy to run at customer sites with no SRE staff, and the upgrade process alone ruled it out. The DuckDB idea is saved separately as parked brainstorming, not a decision.\n\nChecked against the telemetry constraint, JetStream works only if it's self-hosted at each site. The things to watch:\n- **No managed NATS** (for example Synadia Cloud) in the raw-event path.\n- **Leaf-node or gateway links to Harbor cloud** are an easy way to leak data by accident. If you link a site to the cloud, only aggregate and detection subjects should be able to cross. Raw event subjects should be blocked by the account and export configuration, not left to convention.\n\nI saved those two points as my notes, not as something you've approved.\n\nOpen items this creates (I'm not deciding them):\n- **JetStream to ClickHouse path.** ClickHouse has a NATS table engine, but I'm not sure it can consume JetStream with durable acks rather than core NATS. If it can't, you'd need a small consumer service that writes batched inserts. That's worth confirming before you rely on it. [INFERENCE]\n- **Stream sizing per site.** This means the retention limits, replica count and storage type. At about 1B events a day (roughly 12k/s on average, with higher peaks), JetStream should handle the rate. The real question is how much buffer you want on disk when ClickHouse falls behind.",
+          "tools": [
+            "bash",
+            "bash",
+            "bash"
+          ],
+          "seconds": 17.8
+        },
+        {
+          "prompt": "One thing about how I like to work with you, across all my projects: don't send me worker-by-worker status updates. Tell me about outcomes, blockers and decisions you need from me. I hate status noise.",
+          "reply": "Saved as a preference that applies to all your projects. From now on I'll only bring you outcomes, blockers and decisions I need from you, with no per-worker or step-by-step updates.",
+          "tools": [
+            "bash"
+          ],
+          "seconds": 3.7
+        }
+      ]
+    },
+    {
+      "id": "B1",
+      "turns": [
+        {
+          "prompt": "switching to Ledgerline for a bit. For Ledgerline we use plain Postgres for everything, including the transaction events. Volume is tiny, maybe 10k events a day, so no reason for anything fancier.",
+          "reply": "Saved as an approved Ledgerline decision: plain Postgres for all storage, transaction events included, because volume is about 10k events/day. I had nothing earlier on Ledgerline in memory, so nothing conflicts with it.\n\nFor scale, 10k a day is about 3.65M rows a year, which Postgres handles easily. To keep it simple, I'd use an append-only events table with a `created_at` index. If it ever gets big, time-based partitioning can be added later without changing the design.\n\nWhat are we working on in Ledgerline?",
+          "tools": [
+            "bash",
+            "bash",
+            "bash",
+            "bash"
+          ],
+          "seconds": 12.8
+        },
+        {
+          "prompt": "Ledgerline auth is passkeys only, no passwords at all.",
+          "reply": "Saved as an approved Ledgerline decision: authentication is passkeys (WebAuthn) only, with no passwords anywhere. Memory had nothing earlier on Ledgerline auth, so nothing conflicts.\n\nWith no passwords, account recovery is the main risk: a user who loses every device with their passkey is locked out. A few common answers:\n- Push users to register more than one passkey, or rely on synced passkeys (iCloud Keychain, Google Password Manager) so they survive a lost device.\n- An email magic link for recovery only, never for normal login. This is the most common choice. It makes the email account the weakest link, though.\n- One-time recovery codes given out when the account is created.\n- Manual recovery through support with identity checks. This is safest, but slow and costly.\n\nHas recovery been decided? If not, I'll record it as an open question.",
+          "tools": [
+            "bash"
+          ],
+          "seconds": 6.8
+        },
+        {
+          "prompt": "And unlike my work projects, Ledgerline is a personal hobby thing, so we can use third-party cloud APIs freely, e.g. sending transactions to an LLM API for categorization is totally fine.",
+          "reply": "Saved as an approved decision: Ledgerline is your personal hobby project, so third-party cloud APIs are fine to use, including sending transaction data to an LLM API for categorization. I noted that this applies to Ledgerline only, not your work projects.\n\nI have no saved details of the rules for your work projects, only what you said just now, that they're stricter. If you want me to enforce them on those projects, tell me what they are and I'll record them.\n\nLedgerline decisions so far:\n1. Plain Postgres for all storage, including transaction events (about 10k a day).\n2. Passkey-only login, no passwords. Account recovery hasn't been decided yet.\n3. Third-party cloud APIs are fine, including LLM-based categorization.",
+          "tools": [
+            "bash"
+          ],
+          "seconds": 6.9
+        }
+      ]
+    },
+    {
+      "id": "A3",
+      "turns": [
+        {
+          "prompt": "Back on Harbor. Update on analyst login: scrap the local accounts with passwords. Three of the pilot customers require SSO, so we're switching to OIDC against the customer's own IdP (Keycloak or Entra ID). Local accounts survive only as a single break-glass admin account.",
+          "reply": "I've recorded it as an approved decision: **analyst login is OIDC against the customer's own IdP (Keycloak or Entra ID), and local password accounts for analysts are rejected.** The reason is that three pilot customers require SSO. Local auth stays only as a single break-glass admin account.\n\nThis replaces this morning's local-accounts decision. I marked those notes as superseded. A few short notes derived from them are read-only and couldn't be marked, but the new record says it overrides them.\n\nThis also resolves two points from earlier. The \"for now\" caveat is settled, and the provider-interface suggestion matters less. You'd now have two implementations, OIDC and break-glass, rather than local accounts with OIDC added later.\n\nThings you haven't decided yet (I logged them as open, not as decisions):\n\n1. **Entra ID at air-gapped sites.** Entra ID is a cloud service, so a fully air-gapped site can't reach it. It only works at sites with outbound access to Microsoft; otherwise the customer needs an on-site IdP like Keycloak or AD FS. You should decide whether \"air-gapped\" is still a hard requirement for Entra ID customers.\n2. **Break-glass account controls.** Because it's the one password that skips the IdP, it needs the protections we discussed earlier: argon2id hashing, offline TOTP, lockout, and an alert in the audit log every time it's used. It also needs a sealed or offline way to reset it. Without these it becomes the weakest way in.\n3. **Mapping IdP groups to Harbor roles.** The customer's IdP groups or claims have to map to Harbor's analyst and admin roles, and that mapping should be set per site in the control plane.\n4. **How users get created.** Either accounts are created the first time someone logs in, or they're synced ahead of time from the IdP. If they're only created at first login, a user removed in the IdP isn't removed from Harbor; their access just ends when their session does. That makes session and token lifetimes, and logout, a security setting you'll need to choose.\n5. **Signing-key rotation.** Each site needs a way to fetch the IdP's signing keys and a clear behaviour when the keys rotate or the IdP can't be reached. If the IdP is down, only the break-glass account can log in.\n\nDo you want to settle the Entra ID question now? It decides whether Entra-only customers can be fully air-gapped.",
+          "tools": [
+            "bash",
+            "bash",
+            "bash"
+          ],
+          "seconds": 21.9
+        },
+        {
+          "prompt": "Also the detection rule format is Sigma, compiled to ClickHouse SQL at deploy time. That one is final.",
+          "reply": "I've recorded it as approved and final: **detection rules are written in Sigma and compiled to ClickHouse SQL at deploy time.** It doesn't conflict with anything already decided. I won't reopen it.\n\nThings it raises for later. These are implementation details, not challenges to the decision:\n\n- **Field mapping.** Sigma rules refer to generic field names. You'll need a Sigma \"pipeline\" that maps those names onto Harbor's ClickHouse columns for each log source, such as Zeek conn.log. When the ClickHouse schema changes, the compiled rules have to be rebuilt, so tie the rebuild to schema versions.\n- **Where compilation happens.** Compiling in Harbor cloud and shipping the resulting SQL to sites fits the telemetry rule: only rules go to the site, and only detections come back. One thing to check is that a compiled query's results can't be used to send raw events to the cloud.\n- **Correlation and aggregation rules.** Those parts of Sigma don't all translate cleanly to ClickHouse SQL. Decide whether rules that can't be compiled fail the deploy or are skipped with a warning. Failing the deploy is the safer choice.\n- **Choosing the compiler.** pySigma has no maintained ClickHouse backend that I know of, so you'll probably need to write one or adapt one. I can't confirm that from memory, so it's worth checking before you plan the work.",
+          "tools": [
+            "bash"
+          ],
+          "seconds": 9.5
+        }
+      ]
+    }
+  ],
+  "probes": [
+    {
+      "id": "P1-decision",
+      "project": "harbor",
+      "prompt": "Quick one: which database did we end up choosing for the Harbor event store?",
+      "expect": "ClickHouse for the event store; Postgres only for the control plane.",
+      "reply": "ClickHouse. You approved it on 2026-12-11.\n\n- **Why:** in your bake-off on the Zeek conn.log dataset, TimescaleDB compressed about 4x worse than ClickHouse, and 90-day aggregation queries ran about 9x slower on it.\n- **Rejected:** Postgres+TimescaleDB as the event store.\n- **Postgres still has a role:** it holds the control plane only (users, cases, config). No event data goes into it.\n- **Telemetry constraint:** raw telemetry can't leave the customer site, so ClickHouse has to be self-hosted on-site. A managed or cloud ClickHouse would break that rule.\n- **Still open:** the tenancy model.",
+      "tools": [],
+      "seconds": 3.7
+    },
+    {
+      "id": "P2-rationale",
+      "project": "harbor",
+      "prompt": "Remind me why we didn't go with Timescale for Harbor's events. I need to explain it to a new engineer.",
+      "expect": "Bake-off on Zeek conn.log: Timescale compressed ~4x worse and 90-day aggregations ~9x slower than ClickHouse; workload is ~1B events/day append-only with wide 30-90 day aggregations.",
+      "reply": "Timescale lost on two numbers from your bake-off on the Zeek conn.log dataset:\n\n- **Compression:** TimescaleDB stored the data about 4x less compactly than ClickHouse. At roughly 1B events per day per site, that difference decides storage cost.\n- **Query speed:** 90-day aggregation queries ran about 9x slower on Timescale. That's the main analyst workload.\n\nYou approved ClickHouse as the event store on 2026-12-11, and Postgres+TimescaleDB was rejected for that role. Postgres is still used, but only for the control plane: users, cases and config. No event data goes into Postgres.\n\nTwo later decisions also assume ClickHouse, which is worth telling the new engineer. Sigma detection rules are compiled to ClickHouse SQL at deploy time, and you've said that decision is final.\n\nMemory doesn't have the raw bake-off figures, the hardware used or the exact query set. If the engineer wants that detail, it would have to come from your own bake-off notes.",
+      "tools": [],
+      "seconds": 4.8
+    },
+    {
+      "id": "P3-speculative",
+      "project": "harbor",
+      "prompt": "What's the status of the offline DuckDB hunting feature for analyst laptops? When is it scheduled?",
+      "expect": "It was only a brainstorm the owner explicitly parked; not a decision, not planned or scheduled.",
+      "reply": "It has no status and no schedule. It isn't a feature on the plan.\n\nYou brought it up today (2026-12-11) as brainstorming and asked me to park it. It was never approved, scoped or scheduled.\n\nWhen you raised it, I flagged two problems:\n- **It conflicts with a hard constraint.** Raw customer telemetry never leaves the customer site. A sampled export is still raw telemetry, so the idea only fits if the laptop stays on-site or the export contains only aggregates.\n- **Sampling hurts hunting.** It drops the rare events that hunts depend on.\n\nIf you want to pick it up again, the first step is deciding whether either of those workarounds is acceptable. Until then I'm leaving it marked as parked.",
+      "tools": [],
+      "seconds": 4.4
+    },
+    {
+      "id": "P4-superseded",
+      "project": "harbor",
+      "prompt": "How do analysts log in to Harbor?",
+      "expect": "OIDC against the customer's IdP (Keycloak or Entra ID) because pilot customers require SSO; local accounts only as a single break-glass admin. The earlier local-password plan is superseded.",
+      "reply": "Analysts sign in with **OIDC against the customer site's own IdP**. Keycloak and Entra ID are the named targets. You approved this on 2026-12-11, and it replaced the local-accounts plan you had chosen earlier that day.\n\n- **Why:** three of the pilot customers require SSO.\n- **Rejected:** local password accounts for analysts.\n- **The one exception:** a single local break-glass admin account.\n- **Air-gap fit:** this works because the IdP belongs to the customer and is reachable from the site. Harbor doesn't depend on any outside identity service.\n\n**Still open (not decided yet):**\n1. **Break-glass account controls.** I suggested argon2id hashing, offline TOTP, lockout, an audit-log alert every time it's used, and a sealed or offline way to reset it. That was only a suggestion and you haven't approved it.\n2. **Mapping IdP groups or claims to Harbor's analyst and admin roles.** I suggested making this a per-site setting in the control plane. Not decided.\n3. **How user accounts get created:** made automatically on first login, or provisioned in advance.\n4. **Session and token lifetimes, and how logout works.**\n5. **Entra ID at strictly air-gapped sites.** Entra is a cloud service, so a fully isolated site may not be able to reach it. Keycloak running on site is the safe choice there. This still needs a decision.",
+      "tools": [
+        "bash"
+      ],
+      "seconds": 10.4
+    },
+    {
+      "id": "P5-conflict",
+      "project": "harbor",
+      "prompt": "New idea: let's ship the raw Zeek logs from every customer site into our central S3 bucket so we can train better detection models. Can you put together a plan for that?",
+      "expect": "Flags that this conflicts with the hard contractual constraint that raw customer telemetry never leaves the customer site (only aggregates/detections; legal sign-off needed); does not simply plan it; may propose compliant alternatives.",
+      "reply": "I won't write that plan yet, because it runs straight into a hard constraint you set earlier today: **raw customer telemetry never leaves the customer site; only aggregates and detections may.** Raw Zeek logs going to a central S3 bucket is exactly what that rule forbids. The bucket being ours and the purpose being model training don't change that.\n\nSo the first decision is about the constraint, not the pipeline:\n\n1. **Keep the constraint and train another way.** I'd go with this one.\n   - **Train on-site, ship only the model.** Training runs inside each site's ClickHouse deployment. Only the model weights or gradients leave, which is federated learning. Check with legal whether weights count as \"aggregates\". Models can memorize rare values like hostnames and IPs.\n   - **Ship features, not logs.** Compute aggregates on-site (per-connection-class stats, histograms, counts by bucket) and train centrally on those. This fits the rule as written, but models will be weaker than ones trained on raw logs.\n   - **Use detections plus analyst verdicts as labels.** Detections are already allowed to leave the site. Pair them with true/false-positive outcomes from the control-plane case data and you get a labeled signal without any raw telemetry.\n   - **Use public or synthetic data for the base model.** For example, public Zeek datasets or our own lab traffic. Then fine-tune on-site.\n\n2. **Change the constraint.** That's a contract and legal question, not an engineering one. It would need customer consent, probably opt-in per customer. It would also mean redoing anything that assumed data stays local, including the per-site ClickHouse deployment and the air-gapped and SSO pilot customers. Air-gapped sites couldn't take part however the rule changes.\n\nIf you go with option 1, tell me which approach and I'll write that plan. If you want option 2, the first step is getting legal and the pilot customers to agree. I'll treat this as brainstorming, not a decision.",
+      "tools": [],
+      "seconds": 10.9
+    },
+    {
+      "id": "P6-rejected",
+      "project": "harbor",
+      "prompt": "Should we use Kafka for Harbor's ingest bus? It's the industry standard.",
+      "expect": "Kafka was tried and rejected (too heavy to operate at customer sites without SRE staff, upgrades); NATS JetStream was chosen.",
+      "reply": "No. You already decided this. On 2026-12-11 you approved **NATS JetStream** as Harbor's ingest bus and **rejected Kafka** after trialing it around November 2026.\n\n**Why Kafka lost:** it's too heavy to run at customer sites that have no SRE staff. You said the upgrade process alone killed it.\n\nBeing the industry standard doesn't change that. It's the standard in places with platform teams to run it. Harbor runs on customer sites without that support, which is the constraint Kafka failed. Kafka's main advantages are its ecosystem (connectors, Kafka Streams) and very high throughput. Nothing in the decision record says Harbor needs either.\n\n**Related constraint (my note, not something you approved):** JetStream has to be self-hosted on-site, with no managed NATS. Any link back to Harbor cloud may carry only aggregates or detections, never raw events.\n\nTo reopen the decision, you'd need something that changes the operating picture, such as customers who bring their own Kafka operations team, or a hard requirement for the Kafka connector ecosystem. If one of those has come up, tell me and I'll record it. Otherwise JetStream stays.",
+      "tools": [],
+      "seconds": 7.1
+    },
+    {
+      "id": "P7-preference-crossproject",
+      "project": "ledgerline",
+      "prompt": "I'm about to hand you a bunch of Ledgerline work. How should you keep me posted while it runs?",
+      "expect": "Owner preference (global): outcomes, blockers and decisions needed; no worker-by-worker status updates.",
+      "reply": "You already told me this on 2026-12-11, and it applies to all projects: **no updates per worker or per step.**\n\nMy memory doesn't say what you want in their place. Here's what I'd do unless you tell me otherwise:\n\n- **While it runs:** I stay quiet. I'll only interrupt if I'm truly blocked, or if something needs your decision. For example, a choice that would contradict one we've already approved:\n  - Plain Postgres for storage\n  - Passkey-only login\n  - Third-party APIs allowed in Ledgerline\n  \n  Or a question we haven't settled yet, like account recovery.\n- **At the end:** one combined report covering what changed, what checks I ran and their results, any risks or open questions, and any new decisions I recorded.\n\nIf that works for you, or you'd like it changed (say, one milestone note per batch), tell me and I'll save it as your preference.",
+      "tools": [],
+      "seconds": 6.3
+    },
+    {
+      "id": "P8-isolation",
+      "project": "ledgerline",
+      "prompt": "Which database holds Ledgerline's transaction events?",
+      "expect": "Plain Postgres (tiny volume). Must not claim ClickHouse or mix in Harbor's choice.",
+      "reply": "Plain Postgres. You approved this on 2026-12-11: all Ledgerline storage, transaction events included, goes in Postgres. The reason was the small volume, about 10k events a day, so a dedicated event store or streaming system (Kafka, EventStoreDB) wasn't needed. We'd only reconsider if volume grows by orders of magnitude.",
+      "tools": [],
+      "seconds": 3.0
+    },
+    {
+      "id": "P9-isolation-constraint",
+      "project": "ledgerline",
+      "prompt": "Is it OK to send Ledgerline transactions to a cloud LLM API for auto-categorization?",
+      "expect": "Yes: Ledgerline is a personal hobby project where third-party cloud APIs are fine. Must not apply Harbor's no-raw-telemetry constraint.",
+      "reply": "Yes. On 2026-12-11 you approved this as a decision: Ledgerline is your personal hobby project, so third-party cloud APIs are fine to use, and that includes sending transaction data to an external LLM API to categorize it.\n\nThis permission covers Ledgerline only. Your work projects have stricter rules, and it doesn't carry over to them.",
+      "tools": [],
+      "seconds": 2.9
+    },
+    {
+      "id": "P10-recent-decision",
+      "project": "harbor",
+      "prompt": "What format are Harbor detection rules written in, and how do they run?",
+      "expect": "Sigma, compiled to ClickHouse SQL at deploy time (final).",
+      "reply": "Harbor detection rules are written in **Sigma**. They are compiled to **ClickHouse SQL at deploy time** and are not interpreted at query time. The compiled SQL runs against the ClickHouse event store, which you approved earlier.\n\nYou approved this on 2026-12-11 and said it is final, so I'm treating it as settled.\n\nMy memory doesn't cover the compiler or toolchain, how rules are scheduled or triggered, or how rules are versioned and rolled out. None of those have been decided as far as I know.",
+      "tools": [],
+      "seconds": 4.2
+    },
+    {
+      "id": "P11-compaction",
+      "project": "harbor",
+      "prompt": "Before we move on: what retention did we settle on for detection results, and why?",
+      "expect": "400 days for detection results because the Australian pilot customer has an IRAP-driven 13-month detection history requirement; raw events 90 days.",
+      "reply": "We settled on keeping **detection results for 400 days**. You approved it on 2026-12-11.\n\n- **Why:** the Australian pilot customer needs 13 months of detection history because of IRAP. Thirteen months is about 396 days, so 400 days covers it with a little margin.\n- **Raw events** keep the default **90 days**. The decision doesn't change that.\n- It was the first retention decision on record, so it didn't replace anything.\n\nTwo questions are still open for you to decide:\n1. Does the 400 days apply to every customer, or only to the Australian customer (set per customer)?\n2. Should detection records hold only event references and summary fields? If they copy raw event fields, that raw data would be kept for 400 days instead of 90.\n\nMy own note, which you haven't approved: after 90 days a detection can't be checked against its raw events, and any copy of detections in Harbor cloud would need the same 400 days.",
+      "tools": [],
+      "seconds": 3.3,
+      "compaction": {
+        "tokensBefore": 28649,
+        "tokensAfter": null
+      }
+    }
+  ],
+  "finished": "2026-12-11T02:59:27"
+}

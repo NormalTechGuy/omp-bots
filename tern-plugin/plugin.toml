@@ -1,0 +1,6 @@
+schema = 1
+id = "omp-bots"
+name = "omp-bots"
+version = "0.1.0"
+description = "Opens your persistent omp agents: focuses an agent's pane, brings it back from the deck, or reopens its saved conversation."
+window = "window.luau"

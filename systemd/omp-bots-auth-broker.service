@@ -1,0 +1,19 @@
+# Loopback omp auth broker serving the default profile's credential store
+# (~/.omp/agent/agent.db) to named profiles such as `pm`, so no credential is
+# copied into a second store. Installed by omp-bots/install.sh.
+[Unit]
+Description=omp auth broker on 127.0.0.1 for named omp profiles (omp-bots)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/omp auth-broker serve --bind 127.0.0.1:18765
+Restart=on-failure
+RestartSec=5
+# Never let the broker inherit a profile selector: it must serve the default store.
+UnsetEnvironment=OMP_PROFILE PI_PROFILE OMP_AUTH_BROKER_URL
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

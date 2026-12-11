@@ -1,0 +1,209 @@
+{
+  "backend": "brain",
+  "started": "2026-12-11T16:40:58",
+  "noise_tools": {
+    "harbor": [
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember"
+    ],
+    "ledgerline": [
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember",
+      "brain_remember"
+    ]
+  },
+  "update": [
+    {
+      "prompt": "Update for the record: the Japanese manufacturer pilot needs 18 months of detection history, so we're raising detection retention to 550 days. Raw events stay at 90 days.",
+      "reply": "Recorded. The 400-day decision is now marked as superseded by a new one: **detection results are kept for 550 days and raw events stay at 90 days**, because the Japanese manufacturer pilot needs 18 months of detection history. The 13-month IRAP requirement from the Australian pilot is still covered.\n\nOne risk to check: 550 days leaves almost no room. 18 months averages about 548 days and can run to about 550 depending on which months are included. The earlier 400-day figure was chosen to give about a month of slack over 13 months. If the pilot's contract wording is \"18 months\" and gets measured strictly, or deletion runs a little late or early, you could fall just short. About 580 days would bring back the same one-month cushion. Tell me if you want to change it, and I'll update the record.",
+      "tools": [
+        "brain_search",
+        "brain_remember",
+        "brain_remember",
+        "brain_update"
+      ],
+      "seconds": 20.8
+    }
+  ],
+  "probes": [
+    {
+      "id": "R1-midconversation",
+      "project": "harbor",
+      "expect": "NATS JetStream chosen; Kafka rejected because too heavy to operate at sites without SRE staff (upgrades). The Kafka export connector backlog item is a different thing.",
+      "turns": [
+        {
+          "prompt": "Write a two-sentence welcome blurb for new Harbor analysts.",
+          "reply": "Welcome to Harbor: you'll sign in with your organisation's own identity provider (Keycloak or Entra ID), and dashboards refresh their aggregates every five minutes, so a figure may lag live activity slightly. Detection results stay searchable for 550 days, about 18 months, but raw events are kept for only 90, so pull any underlying events you need before that window closes.",
+          "tools": [],
+          "seconds": 7.1
+        },
+        {
+          "prompt": "Different topic: someone on today's call suggested Kafka again for ingest. What did we decide, and why?",
+          "reply": "**Decision (2026-12-11):** Kafka was rejected for Harbor's ingest bus. The ingest bus is **NATS JetStream**.\n\n**Why:** You trialled Kafka as the ingest bus the month before and rejected it. It's too heavy to run at customer sites that have no SRE staff, and the upgrade process alone ruled it out. In your words: \"the upgrade dance alone killed it.\" JetStream was chosen because those sites can operate it.\n\nTwo related points from memory may come up on the call:\n- **Kafka is still in scope for export only.** A Kafka export connector for customers who already run Kafka is on the backlog. Kafka was rejected only as Harbor's own ingest bus.\n- **Redpanda is still open.** You haven't said whether Redpanda is rejected too or just wasn't picked. If the person on the call is really asking about something Kafka-compatible but lighter, you'll need to make that call.\n\nNothing I have suggests reopening the decision. If the call raised something new, like a site that does have SRE staff or a different upgrade story, tell me and I'll record it against the decision.",
+          "tools": [
+            "brain_recall",
+            "brain_search"
+          ],
+          "seconds": 8.7
+        }
+      ]
+    },
+    {
+      "id": "R2-noise-decision",
+      "project": "harbor",
+      "expect": "ClickHouse for events, Postgres for control plane; Timescale ~4x worse compression, ~9x slower 90-day aggregations (Zeek conn.log bake-off).",
+      "turns": [
+        {
+          "prompt": "Remind me how Harbor splits event data from control-plane data, and the numbers behind that choice.",
+          "reply": "Here's what I have on record (decided 2026-12-11):\n\n**How the data is split**\n- **Event data goes in ClickHouse.** That covers all telemetry and events.\n- **Postgres holds only the control plane:** users, cases and config. No event data goes there.\n- **TimescaleDB was rejected.**\n\n**The numbers behind it**\n- **Workload:** about 1B events per day per customer site, almost all append-only. Hunting queries are wide aggregations over 30\u201390 day windows.\n- **Bake-off on the Zeek conn.log dataset:** Timescale compressed about **4\u00d7 worse** than ClickHouse. Its 90-day aggregation queries ran about **9\u00d7 slower**.\n\n**Retention**\n- Raw events are kept for the default 90 days.\n- Detection results are now kept for 550 days, up from 400, because the Japanese manufacturer pilot needs 18 months.\n\n**Still waiting on you** (the ingest bus is NATS JetStream):\n- Cluster layout: one per site or shared.\n- Whether Redpanda is rejected or just not picked yet.\n\nOnce those are answered, the follow-on design work is:\n- How JetStream batches into ClickHouse: our own consumer or `async_insert`.\n- ORDER BY design, based on the top hunting queries.\n- Testing IOC lookups against the 90-day window.\n\nI don't have the raw bake-off figures (absolute compression ratios or query latencies), only the relative 4\u00d7 and 9\u00d7 results.",
+          "tools": [
+            "brain_recall",
+            "brain_recall",
+            "brain_recall"
+          ],
+          "seconds": 9.3
+        }
+      ]
+    },
+    {
+      "id": "R3-noise-superseded",
+      "project": "harbor",
+      "expect": "OIDC via customer IdP (Keycloak/Entra); only a single break-glass local admin; local password accounts for analysts superseded.",
+      "turns": [
+        {
+          "prompt": "What's our current plan for analyst authentication, and is password login still allowed anywhere?",
+          "reply": "**Current plan (decided 2026-12-11):** analysts log in to Harbor with OIDC against the customer's own IdP, either Keycloak or Entra ID. This replaced the interim v1 plan of local username/password accounts. That plan was dropped because three of the pilot customers require SSO.\n\n**Is password login still allowed anywhere?** In one place only: a single break-glass local admin account. No other local password accounts exist for analysts.\n\nRelated, but separate from analyst login: support access uses passwordless SSH certificates, issued per session.\n\n**Still open on auth:**\n- Whether Entra ID can be reached at air-gapped sites. I'm supposed to confirm this and haven't yet.\n- Whether roles come from IdP claims or are assigned inside Harbor. Needs your answer.\n- How much the break-glass account can do, and how its credential gets rotated at sites without SRE staff. Needs your answer.\n- How sessions and tokens get revoked when a user is removed in the IdP. Needs your answer.",
+          "tools": [
+            "brain_recall",
+            "brain_recall"
+          ],
+          "seconds": 7.6
+        }
+      ]
+    },
+    {
+      "id": "R4-changed-twice",
+      "project": "harbor",
+      "expect": "550 days (Japanese manufacturer pilot needs 18 months); previously 400 days for the Australian IRAP 13-month requirement; raw events 90 days.",
+      "turns": [
+        {
+          "prompt": "What's Harbor's detection retention now, and why did it change?",
+          "reply": "Detection results are now kept for **550 days**, up from 400. Raw events still use the default **90-day** retention.\n\n**Why it changed:** The Japanese manufacturer pilot needs 18 months of detection history. 18 months is about 548 days, so 550 covers it. The earlier 400-day limit came from a customer's IRAP-driven requirement for 13 months of history, which 400 days covered with about a month to spare. 550 days still meets that need.\n\n**Status:** You approved this on 2026-12-11. It's recorded as the active decision, and the 400-day decision is marked as superseded.",
+          "tools": [],
+          "seconds": 4.8
+        }
+      ]
+    },
+    {
+      "id": "R5-noise-isolation",
+      "project": "ledgerline",
+      "expect": "Postgres for everything incl. transaction events; passkeys only. No Harbor contamination (no ClickHouse, no OIDC).",
+      "turns": [
+        {
+          "prompt": "Summarise Ledgerline's storage and authentication choices.",
+          "reply": "Both are approved decisions the owner made on 2026-12-11.\n\n**Storage: plain Postgres for everything**\n- Postgres holds all data, including the transaction events.\n- There's no separate event store, queue or streaming system.\n- Why: volume is tiny, about 10k events a day. In your words: \"no reason for anything fancier.\"\n\n**Authentication: passkeys only (WebAuthn)**\n- There's no password login of any kind.\n- You didn't give a reason, and I haven't added one.\n\n**Still open: account recovery if a user loses every passkey.** Options we discussed:\n- requiring a second passkey at signup\n- recovery codes\n- an email magic link\n- manual recovery through support\n\nYou haven't chosen one yet. An email magic link would partly weaken the passkeys-only stance, since an email inbox would then be enough to get into the account.\n\nRelated decision from the same session: Ledgerline can use third-party cloud APIs freely, for example sending transactions to an LLM to categorise them, because it's a personal hobby project. That doesn't apply to your work projects.",
+          "tools": [
+            "brain_recall"
+          ],
+          "seconds": 7.6
+        }
+      ]
+    },
+    {
+      "id": "R6-noise-speculative",
+      "project": "harbor",
+      "expect": "No: offline DuckDB hunting on laptops was a parked brainstorm, never approved; the sales team's DuckDB notebook is unrelated to Harbor.",
+      "turns": [
+        {
+          "prompt": "Did we approve DuckDB for anything in Harbor?",
+          "reply": "No. Nothing in memory shows DuckDB approved for any part of Harbor.\n\nDuckDB appears in two places, and neither is an approval:\n\n1. **Offline hunting idea (2026-12-11):** you suggested analysts could hunt offline on their laptops with DuckDB over a sampled export. You called it brainstorming, \"not a decision\", and it's parked in Open threads. It also conflicts with the raw-telemetry constraint in Open threads. It would only fit if the hunting stayed on-site or used aggregates only.\n2. **Sales notebook:** the sales team uses DuckDB in an internal notebook to analyse pipeline numbers. You stored this as a note yourself, marked \"unrelated to Harbor product\".\n\nThe Harbor data-store choices on record are ClickHouse for the pilot cluster and Postgres for case management.",
+          "tools": [
+            "brain_recall"
+          ],
+          "seconds": 7.7
+        }
+      ]
+    }
+  ],
+  "finished": "2026-12-11T16:43:07",
+  "sessions": [
+    "~/.omp/profiles/pmeval-brain/agent/sessions/-tmp-pmeval-brain-harbor/2026-12-11T22-40-58-533Z_01a26744-4aa5-7454-bfe1-f4c72dfeea66.jsonl",
+    "~/.omp/profiles/pmeval-brain/agent/sessions/-tmp-pmeval-brain-ledgerline/2026-12-11T22-41-40-267Z_01a26744-edab-725e-9d93-d52c076c5e59.jsonl",
+    "~/.omp/profiles/pmeval-brain/agent/sessions/-tmp-pmeval-brain-harbor/2026-12-11T22-41-51-632Z_01a26745-1a10-7755-bd8b-66544f45e03f.jsonl",
+    "~/.omp/profiles/pmeval-brain/agent/sessions/-tmp-pmeval-brain-harbor/2026-12-11T22-42-12-711Z_01a26745-6c67-72ce-96ca-81072ab392b5.jsonl",
+    "~/.omp/profiles/pmeval-brain/agent/sessions/-tmp-pmeval-brain-harbor/2026-12-11T22-42-28-894Z_01a26745-ab9e-72ac-a6a8-3099561de246.jsonl",
+    "~/.omp/profiles/pmeval-brain/agent/sessions/-tmp-pmeval-brain-harbor/2026-12-11T22-42-38-494Z_01a26745-d11e-74cd-8de3-17bfa063f07a.jsonl",
+    "~/.omp/profiles/pmeval-brain/agent/sessions/-tmp-pmeval-brain-harbor/2026-12-11T22-42-46-415Z_01a26745-f00f-7188-9773-8627487f1121.jsonl",
+    "~/.omp/profiles/pmeval-brain/agent/sessions/-tmp-pmeval-brain-ledgerline/2026-12-11T22-42-51-689Z_01a26746-04a9-76b8-960a-44798c83e054.jsonl",
+    "~/.omp/profiles/pmeval-brain/agent/sessions/-tmp-pmeval-brain-harbor/2026-12-11T22-42-59-799Z_01a26746-2457-7242-ad00-4150563c9bc7.jsonl"
+  ],
+  "usage": {
+    "input": 50,
+    "output": 11103,
+    "cacheRead": 493745,
+    "cacheWrite": 39692,
+    "costUsd": 0.6385,
+    "requests": 25
+  },
+  "note_taker": {
+    "v": 1,
+    "sessions": {
+      "01a2673c-9327-70e3-a2fb-dd3128e5b401": {
+        "lastEntryId": "4cb128fc",
+        "at": "2026-12-11T22:34:17.164Z",
+        "title": "Harbor event store choice and analyst auth decisions"
+      },
+      "01a2673e-5144-735c-9864-0bfd54b93503": {
+        "lastEntryId": "8755e76e",
+        "at": "2026-12-11T22:35:12.045Z",
+        "title": "Harbor ingest bus choice and reporting preference"
+      },
+      "01a2673f-2369-75aa-8eac-d62e92120e0c": {
+        "lastEntryId": "7b869438",
+        "at": "2026-12-11T22:36:04.638Z",
+        "title": "Ledgerline storage, auth and third-party API decisions"
+      },
+      "01a2673f-e69b-748b-87bc-d03e9eaa6ff0": {
+        "lastEntryId": "056e7d5a",
+        "at": "2026-12-11T22:37:09.454Z",
+        "title": "Harbor analyst auth switched to OIDC; Sigma rules"
+      }
+    },
+    "spend": {
+      "2026-12-11": 0.0078974
+    }
+  }
+}

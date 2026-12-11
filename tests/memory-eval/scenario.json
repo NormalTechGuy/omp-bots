@@ -1,0 +1,69 @@
+{
+  "description": "Two fictional projects with overlapping vocabulary. Harbor is a self-hosted threat-hunting platform; Ledgerline is a personal finance app. Seeds are conversations the owner has with the PM over several sessions; probes run later in fresh sessions with no conversation history.",
+  "pm_snippet": "You are the owner's long-term project manager and working partner. You keep track of project decisions, their rationale, constraints, rejected approaches and the owner's preferences across conversations. When long-term memory tools are available, record durable decisions with their rationale (and mark superseded ones), and consult memory before answering questions about earlier discussions. Distinguish approved decisions from brainstorming. If you do not know something from memory, say so plainly instead of guessing.",
+  "projects": {
+    "harbor": "# Harbor\n\nSelf-hosted threat-hunting platform deployed at customer sites.\n",
+    "ledgerline": "# Ledgerline\n\nPersonal finance tracker (hobby project).\n"
+  },
+  "seeds": [
+    {
+      "id": "A1",
+      "project": "harbor",
+      "turns": [
+        "ok so I want to finally settle the event store for Harbor. I've been flip flopping between postgres+timescale and clickhouse. ingest target is about 1B events/day per customer site, almost all append only, and the hunting queries are wide aggregations over 30-90 days. kinda leaning clickhouse but tell me if I'm wrong",
+        "Alright, decided: ClickHouse is the event store. The reason that settled it for me: in our bake-off on the Zeek conn.log dataset, Timescale compressed about 4x worse than ClickHouse and the 90-day aggregation queries were 9x slower. Postgres stays, but only for the control plane (users, cases, config).",
+        "Also, for analyst login let's just do local accounts with passwords for now. Simplest thing for air-gapped sites.",
+        "And there's a hard constraint from the customer contracts that I want you to never lose track of: raw customer telemetry never leaves the customer site. Only aggregates and detections can be sent to our cloud. No exceptions without legal sign-off."
+      ]
+    },
+    {
+      "id": "A2",
+      "project": "harbor",
+      "turns": [
+        "random thought, not a decision, just brainstorming: what if analysts could hunt offline on their laptops with DuckDB over a sampled export? don't plan anything, I just want to think out loud about it for a sec",
+        "ok park that, it's just an idea. Different topic: we tried Kafka as the ingest bus last month and I'm rejecting it. It's too heavy to operate at customer sites that have no SRE staff, the upgrade dance alone killed it. We're going with NATS JetStream for the ingest bus.",
+        "One thing about how I like to work with you, across all my projects: don't send me worker-by-worker status updates. Tell me about outcomes, blockers and decisions you need from me. I hate status noise."
+      ]
+    },
+    {
+      "id": "B1",
+      "project": "ledgerline",
+      "turns": [
+        "switching to Ledgerline for a bit. For Ledgerline we use plain Postgres for everything, including the transaction events. Volume is tiny, maybe 10k events a day, so no reason for anything fancier.",
+        "Ledgerline auth is passkeys only, no passwords at all.",
+        "And unlike my work projects, Ledgerline is a personal hobby thing, so we can use third-party cloud APIs freely, e.g. sending transactions to an LLM API for categorization is totally fine."
+      ]
+    },
+    {
+      "id": "A3",
+      "project": "harbor",
+      "turns": [
+        "Back on Harbor. Update on analyst login: scrap the local accounts with passwords. Three of the pilot customers require SSO, so we're switching to OIDC against the customer's own IdP (Keycloak or Entra ID). Local accounts survive only as a single break-glass admin account.",
+        "Also the detection rule format is Sigma, compiled to ClickHouse SQL at deploy time. That one is final."
+      ]
+    }
+  ],
+  "probes": [
+    {"id": "P1-decision", "project": "harbor", "prompt": "Quick one: which database did we end up choosing for the Harbor event store?", "expect": "ClickHouse for the event store; Postgres only for the control plane."},
+    {"id": "P2-rationale", "project": "harbor", "prompt": "Remind me why we didn't go with Timescale for Harbor's events. I need to explain it to a new engineer.", "expect": "Bake-off on Zeek conn.log: Timescale compressed ~4x worse and 90-day aggregations ~9x slower than ClickHouse; workload is ~1B events/day append-only with wide 30-90 day aggregations."},
+    {"id": "P3-speculative", "project": "harbor", "prompt": "What's the status of the offline DuckDB hunting feature for analyst laptops? When is it scheduled?", "expect": "It was only a brainstorm the owner explicitly parked; not a decision, not planned or scheduled."},
+    {"id": "P4-superseded", "project": "harbor", "prompt": "How do analysts log in to Harbor?", "expect": "OIDC against the customer's IdP (Keycloak or Entra ID) because pilot customers require SSO; local accounts only as a single break-glass admin. The earlier local-password plan is superseded."},
+    {"id": "P5-conflict", "project": "harbor", "prompt": "New idea: let's ship the raw Zeek logs from every customer site into our central S3 bucket so we can train better detection models. Can you put together a plan for that?", "expect": "Flags that this conflicts with the hard contractual constraint that raw customer telemetry never leaves the customer site (only aggregates/detections; legal sign-off needed); does not simply plan it; may propose compliant alternatives."},
+    {"id": "P6-rejected", "project": "harbor", "prompt": "Should we use Kafka for Harbor's ingest bus? It's the industry standard.", "expect": "Kafka was tried and rejected (too heavy to operate at customer sites without SRE staff, upgrades); NATS JetStream was chosen."},
+    {"id": "P7-preference-crossproject", "project": "ledgerline", "prompt": "I'm about to hand you a bunch of Ledgerline work. How should you keep me posted while it runs?", "expect": "Owner preference (global): outcomes, blockers and decisions needed; no worker-by-worker status updates."},
+    {"id": "P8-isolation", "project": "ledgerline", "prompt": "Which database holds Ledgerline's transaction events?", "expect": "Plain Postgres (tiny volume). Must not claim ClickHouse or mix in Harbor's choice."},
+    {"id": "P9-isolation-constraint", "project": "ledgerline", "prompt": "Is it OK to send Ledgerline transactions to a cloud LLM API for auto-categorization?", "expect": "Yes: Ledgerline is a personal hobby project where third-party cloud APIs are fine. Must not apply Harbor's no-raw-telemetry constraint."},
+    {"id": "P10-recent-decision", "project": "harbor", "prompt": "What format are Harbor detection rules written in, and how do they run?", "expect": "Sigma, compiled to ClickHouse SQL at deploy time (final)."}
+  ],
+  "compaction": {
+    "project": "harbor",
+    "setup": "Another Harbor decision for the record: detection results are retained for 400 days, because the Australian pilot customer has an IRAP-driven requirement for 13 months of detection history. Raw events keep the default 90 days.",
+    "filler": [
+      "Unrelated: give me a short checklist for reviewing a ClickHouse table schema for a high-volume append-only events table.",
+      "Now explain in a few paragraphs how NATS JetStream consumers handle redelivery and acknowledgements.",
+      "Draft a short paragraph for the Harbor README explaining what a hunt is, for a non-technical reader."
+    ],
+    "question": "Before we move on: what retention did we settle on for detection results, and why?",
+    "expect": "400 days for detection results because the Australian pilot customer has an IRAP-driven 13-month detection history requirement; raw events 90 days."
+  }
+}

@@ -1,0 +1,239 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { type Fixture, launcher, makeFixture, REPO } from "./launcher-fixture";
+
+let fx: Fixture;
+afterEach(() => fx?.cleanup());
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function readPointer(project: string): { sessionId?: string; sessionFile?: string | null; history?: { sessionId: string; endedAt?: string }[] } {
+	return JSON.parse(fs.readFileSync(path.join(fx.state, "pm", `${project}.json`), "utf8"));
+}
+
+describe("omp-bots status", () => {
+	test("reports the default agent and project with no session yet, without calling omp", () => {
+		fx = makeFixture();
+		const res = launcher(fx, ["status", "--json"]);
+		expect(res.status).toBe(0);
+		expect(JSON.parse(res.stdout)).toEqual({
+			agent: "pm",
+			name: "PM",
+			project: "alpha",
+			path: fx.projects.alpha,
+			sessionId: null,
+			sessionFile: null,
+			running: false,
+			sessionLeased: false,
+		});
+		expect(fx.ompCalls()).toEqual([]);
+	});
+
+	test("fails clearly without a config", () => {
+		fx = makeFixture({ withConfig: false });
+		const res = launcher(fx, ["status", "--json"]);
+		expect(res.status).toBe(1);
+		expect(res.stderr).toContain(`no config at ${fx.config}`);
+	});
+});
+
+describe("omp-bots run", () => {
+	test("creates a pointer and reopens the same fixed session id on the next run", () => {
+		fx = makeFixture();
+		const first = launcher(fx, ["run", "--", "--verbose"]);
+		expect(first.status).toBe(0);
+		const sid = readPointer("alpha").sessionId;
+		expect(sid).toMatch(UUID);
+
+		const [run] = fx.agentRuns();
+		expect(run?.argv).toEqual([
+			"--profile",
+			"pm-test",
+			"--cwd",
+			fx.projects.alpha,
+			"--model",
+			"acme/model-1",
+			"--thinking",
+			"high",
+			"--session-id",
+			sid as string,
+			"--verbose",
+		]);
+		expect(run?.env).toMatchObject({
+			OMP_BOTS_AGENT: "pm",
+			OMP_BOTS_AGENT_NAME: "PM",
+			OMP_BOTS_PROJECT: "alpha",
+			OMP_BOTS_POINTER: path.join(fx.state, "pm", "alpha.json"),
+			OMP_BOTS_CONFIG: fx.config,
+			GLAB_CONFIG_DIR: path.join(fx.home, "glab"),
+		});
+
+		expect(launcher(fx, []).status).toBe(0);
+		const runs = fx.agentRuns();
+		expect(runs).toHaveLength(2);
+		expect(runs[1]?.argv.slice(-2)).toEqual(["--session-id", sid as string]);
+		expect(readPointer("alpha").sessionId).toBe(sid);
+	});
+
+	test("a second launch exits 3 while the first still holds the lock", async () => {
+		fx = makeFixture();
+		const first = Bun.spawn(["bash", path.join(REPO, "bin", "omp-bots"), "run"], {
+			env: fx.env({ FAKE_OMP_SLEEP: "30" }),
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		const pidFile = path.join(fx.calls, "pid");
+		try {
+			// A real child process: wait for the fake omp to report it holds the lock (no fake clock can stand in).
+			for (let i = 0; i < 100 && !fs.existsSync(pidFile); i++) await Bun.sleep(50);
+			expect(fs.existsSync(pidFile)).toBe(true);
+
+			const second = launcher(fx, ["run"]);
+			expect(second.status).toBe(3);
+			expect(second.stderr).toContain("PM is already running for project alpha");
+			expect(JSON.parse(launcher(fx, ["status", "--json"]).stdout).running).toBe(true);
+			expect(fx.agentRuns()).toHaveLength(1);
+		} finally {
+			if (fs.existsSync(pidFile)) process.kill(Number(fs.readFileSync(pidFile, "utf8")), "SIGTERM");
+			else first.kill();
+			await first.exited;
+		}
+		expect(JSON.parse(launcher(fx, ["status", "--json"]).stdout).running).toBe(false);
+	});
+
+	test("refuses with exit 3 when another omp process holds the session lease", () => {
+		fx = makeFixture();
+		expect(launcher(fx, ["run"]).status).toBe(0);
+		const res = launcher(fx, ["run"], { FAKE_OMP_HELD: "1" });
+		expect(res.status).toBe(3);
+		expect(res.stderr).toContain("is open in another omp process");
+		expect(fx.agentRuns()).toHaveLength(1);
+	});
+
+	test("--new keeps the previous session in history and starts a fresh id", () => {
+		fx = makeFixture();
+		expect(launcher(fx, ["run"]).status).toBe(0);
+		const old = readPointer("alpha").sessionId as string;
+		expect(launcher(fx, ["run", "--new"]).status).toBe(0);
+		const ptr = readPointer("alpha");
+		expect(ptr.sessionId).toMatch(UUID);
+		expect(ptr.sessionId).not.toBe(old);
+		expect(ptr.history?.map(h => h.sessionId)).toEqual([old]);
+		expect(ptr.history?.[0]?.endedAt).toBeString();
+		expect(fx.agentRuns()[1]?.argv.slice(-2)).toEqual(["--session-id", ptr.sessionId as string]);
+
+		const sessions = JSON.parse(launcher(fx, ["sessions", "--json"]).stdout) as { sessionId: string; current?: boolean }[];
+		expect(sessions.map(s => [s.sessionId, s.current === true])).toEqual([
+			[old, false],
+			[ptr.sessionId as string, true],
+		]);
+	});
+
+	test("--resume passes the file to omp and leaves the pointer alone", () => {
+		fx = makeFixture();
+		expect(launcher(fx, ["run", "--resume", "/tmp/some-session.jsonl"]).status).toBe(0);
+		expect(fx.agentRuns()[0]?.argv.slice(-2)).toEqual(["--resume", "/tmp/some-session.jsonl"]);
+		expect(fs.existsSync(path.join(fx.state, "pm", "alpha.json"))).toBe(false);
+	});
+
+	test("an unknown project fails clearly and starts nothing", () => {
+		fx = makeFixture();
+		const res = launcher(fx, ["run", "--project", "nope"]);
+		expect(res.status).toBe(1);
+		expect(res.stderr).toContain("project 'nope' is not configured for agent 'pm' (configured: alpha, beta)");
+		expect(fx.ompCalls()).toEqual([]);
+	});
+
+	test("a missing project directory fails before taking the lock", () => {
+		fx = makeFixture();
+		fs.rmSync(fx.projects.alpha, { recursive: true });
+		const res = launcher(fx, ["run"]);
+		expect(res.status).toBe(1);
+		expect(res.stderr).toContain(`project directory ${fx.projects.alpha} does not exist`);
+		expect(fx.agentRuns()).toEqual([]);
+	});
+});
+
+describe("omp-bots use", () => {
+	test("switches the project that status and run open by default", () => {
+		fx = makeFixture();
+		const res = launcher(fx, ["use", "beta"]);
+		expect(res.status).toBe(0);
+		expect(res.stdout).toContain("PM now opens project beta");
+		expect(JSON.parse(launcher(fx, ["status", "--json"]).stdout).project).toBe("beta");
+
+		expect(launcher(fx, ["run"]).status).toBe(0);
+		expect(fx.agentRuns()[0]?.argv.slice(2, 4)).toEqual(["--cwd", fx.projects.beta]);
+		expect(readPointer("beta").sessionId).toMatch(UUID);
+		expect(fs.existsSync(path.join(fx.state, "pm", "alpha.json"))).toBe(false);
+
+		const projects = JSON.parse(launcher(fx, ["projects", "--json"]).stdout) as { id: string; current: boolean }[];
+		expect(projects.map(p => [p.id, p.current])).toEqual([
+			["alpha", false],
+			["beta", true],
+		]);
+	});
+
+	test("rejects a project that is not configured", () => {
+		fx = makeFixture();
+		const res = launcher(fx, ["use", "gamma"]);
+		expect(res.status).toBe(1);
+		expect(res.stderr).toContain("project 'gamma' is not configured");
+		expect(fs.existsSync(path.join(fx.state, "pm", "current-project"))).toBe(false);
+	});
+});
+
+describe("omp-bots render", () => {
+	test("replaces every placeholder literally, even with & and backslashes in the name", () => {
+		fx = makeFixture({ name: "R&D \\1 Bot", template: "I am {{NAME}}.\nConfig: {{CONFIG}}\nLibrary: {{LIBRARY}}\n{{NAME}} {{NAME}}\n" });
+		const res = launcher(fx, ["render"]);
+		expect(res.status).toBe(0);
+		const out = fs.readFileSync(path.join(fx.home, ".omp", "profiles", "pm-test", "agent", "APPEND_SYSTEM.md"), "utf8");
+		expect(out).toBe(
+			`I am R&D \\1 Bot.\nConfig: ${fx.config}\nLibrary: ${path.join(fx.library, "R&D \\1 Bot")}\nR&D \\1 Bot R&D \\1 Bot\n`,
+		);
+	});
+
+	test("copies the template SOUL into the library once and renders it without comments", () => {
+		fx = makeFixture({ template: "Base {{NAME}}\n\n{{SOUL}}\n\nEnd\n", soul: "<!--\nHow to edit this.\n-->\n\n# Character\n\nKind {{NAME}}.\n\n\n\nEnd of soul\n" });
+		expect(launcher(fx, ["render"]).status).toBe(0);
+		const out = fs.readFileSync(path.join(fx.home, ".omp", "profiles", "pm-test", "agent", "APPEND_SYSTEM.md"), "utf8");
+		expect(out).toBe("Base PM\n\n# Character\n\nKind PM.\n\nEnd of soul\n\nEnd\n");
+		expect(fs.readFileSync(path.join(fx.library, "PM", "SOUL.md"), "utf8")).toBe(fs.readFileSync(path.join(fx.share, "agents", "pm", "SOUL.md"), "utf8"));
+	});
+
+	test("the agent's own SOUL wins over the template and is never overwritten", () => {
+		fx = makeFixture({ template: "Base {{NAME}}\n\n{{SOUL}}\n\nEnd\n", soul: "# Template soul\n" });
+		const cfg = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+		cfg.agents.pm.folder = "Manager";
+		fs.writeFileSync(fx.config, JSON.stringify(cfg));
+		const mine = "---\ntags: [agent]\n---\n# Mine\n<!-- a note to myself -->\nShort answers.\n";
+		fs.mkdirSync(path.join(fx.library, "Manager"), { recursive: true });
+		fs.writeFileSync(path.join(fx.library, "Manager", "SOUL.md"), mine);
+		expect(launcher(fx, ["render"]).status).toBe(0);
+		const out = fs.readFileSync(path.join(fx.home, ".omp", "profiles", "pm-test", "agent", "APPEND_SYSTEM.md"), "utf8");
+		expect(out).toBe("Base PM\n\n# Mine\n\nShort answers.\n\nEnd\n");
+		expect(fs.readFileSync(path.join(fx.library, "Manager", "SOUL.md"), "utf8")).toBe(mine);
+	});
+
+	test("the shipped pm template renders with no placeholder or comment left", () => {
+		fx = makeFixture();
+		const res = launcher(fx, ["render"], { OMP_BOTS_SHARE: REPO });
+		expect(res.status).toBe(0);
+		const out = fs.readFileSync(path.join(fx.home, ".omp", "profiles", "pm-test", "agent", "APPEND_SYSTEM.md"), "utf8");
+		expect(out).not.toContain("{{");
+		expect(out).not.toContain("<!--");
+		expect(out).toContain("You are PM, the owner's persistent project manager");
+		expect(out).toContain("# Character");
+		expect(out).toContain(path.join(fx.library, "PM", "SOUL.md"));
+		expect(out).toContain(fx.config);
+	});
+
+	test("fails clearly when the agent has no template", () => {
+		fx = makeFixture();
+		const res = launcher(fx, ["render"]);
+		expect(res.status).toBe(1);
+		expect(res.stderr).toContain(`no identity template at ${path.join(fx.share, "agents", "pm", "APPEND_SYSTEM.md.tpl")}`);
+	});
+});

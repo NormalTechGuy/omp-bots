@@ -1,0 +1,9 @@
+node_modules/
+*.log
+.DS_Store
+/tmp/
+# local-only fixtures and reports derived from real sessions
+tests/replay/local/
+tests/**/results/local/
+__pycache__/
+*.pyc

@@ -1,0 +1,52 @@
+# Settings for the project manager's omp profile (~/.omp/profiles/<profile>/agent/config.yml).
+# install.sh writes this file only when the profile has none. When the profile
+# already has settings it only adds keys from here that the profile lacks and
+# never changes a key the profile already sets (the agent may have tuned its
+# own settings, and changing them mid-conversation rewrites its prompt cache).
+# Model and thinking for the agent itself come from ~/.config/omp-bots/config.json.
+
+auth:
+  # Credentials come from the default profile's store through the loopback auth
+  # broker (omp-bots-auth-broker.service); nothing is copied into this profile.
+  broker:
+    url: http://127.0.0.1:18765
+
+modelRoles:
+  default: anthropic/claude-opus-5-5:high
+  task: anthropic/claude-opus-5-5:medium
+  slow: anthropic/claude-opus-5-5:high
+  smol: anthropic/claude-haiku-5-5:high
+  review: openai-codex/gpt-6.2-astra:high
+  advisor: openai-codex/gpt-6.2-astra:medium
+
+defaultThinkingLevel: high
+setupVersion: 3
+startup:
+  setupWizard: false
+
+# Long-term memory is the omp-bots brain (the extension's brain_* tools and the
+# Markdown library), so omp's own memory backend and auto-learning stay off.
+memory:
+  backend: off
+autolearn:
+  enabled: false
+
+gitlab:
+  enabled: true
+github:
+  enabled: false
+
+# Workers run in the background and report back when done (set explicitly:
+# RPC hosts otherwise pin a neutral default).
+async:
+  enabled: true
+
+# Workers: isolated workspaces whose changes stay on their own branch instead
+# of being applied to the agent's checkout.
+task:
+  isolation:
+    enabled: true
+    merge: branch
+    apply: false
+  enableEffort: true
+  crossInstance: true

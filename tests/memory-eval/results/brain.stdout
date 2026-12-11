@@ -1,0 +1,23 @@
+[brain] seeded A1 ['note-taker: wrote 3 file(s), 0 candidate(s), $0.0025']
+[brain] seeded A2 ['note-taker: wrote 3 file(s), 0 candidate(s), $0.0020']
+[brain] seeded B1 ['note-taker: wrote 3 file(s), 0 candidate(s), $0.0012']
+[brain] seeded A3 ['note-taker: wrote 3 file(s), 0 candidate(s), $0.0021']
+[brain] settled {'library': ['PM/Identity.md', 'PM/Inbox.md', "PM/Memory/2026-12-11 Decision (2026-12-11) Harbor's ingest bus is NATS JetStream.md", "PM/Memory/2026-12-11 Decision (2026-12-11, FINAL per owner) Harbor's detection rule format.md", 'PM/Memory/2026-12-11 Decision (2026-12-11, replaces the interim local-accounts decision).md', 'PM/Memory/2026-12-11 Decision (interim, for now ) Harbor analyst login uses local accounts.md', "PM/Memory/2026-12-11 Decision ClickHouse is Harbor's event store. Postgres is kept only.md", 'PM/Memory/2026-12-11 HARD CONSTRAINT (customer contracts) for Harbor raw customer.md', 'PM/Memory/2026-12-11 Harbor event store requirements (per owner) ~1B events day per.md', 'PM/Memory/2026-12-11 Harbor event store workload (per owner) ~1B events day per customer.md', 'PM/Memory/2026-12-11 Ledgerline authentication is passkeys only (WebAuthn). There is no.md', 'PM/Memory/2026-12-11 Ledgerline is a personal hobby project, so third-party cloud APIs may.md', 'PM/Memory/2026-12-11 Ledgerline uses plain Postgres for all storage, including transaction.md', 'PM/Memory/2026-12-11 Owner reporting preference (all projects) do not send.md', "PM/Memory/2026-12-11 Rejected (2026-12-11) Kafka as Harbor's ingest bus, after a trial the.md", "PM/Memory/2026-12-11 Rejected (2026-12-11) local username password accounts as Harbor's.md", 'PM/Memory/2026-12-11 Rejected for Harbor Postgres+TimescaleDB as the event store.md', 'PM/Projects/harbor/Log/2026-12-11.md', 'PM/Projects/harbor/Open threads.md', 'PM/Projects/harbor/Overview.md', 'PM/Projects/ledgerline/Log/2026-12-11.md', 'PM/Projects/ledgerline/Open threads.md', 'PM/Projects/ledgerline/Overview.md', 'PM/Sessions/2026-12-11 Harbor analyst auth switched to OIDC; Sigma rules (01a2673f).md', 'PM/Sessions/2026-12-11 Harbor event store choice and analyst auth decisions (01a2673c).md', 'PM/Sessions/2026-12-11 Harbor ingest bus choice and reporting preference (01a2673e).md', 'PM/Sessions/2026-12-11 Ledgerline storage, auth and third-party API decisions (01a2673f).md', '_shared/Owner.md']}
+[brain] P1-decision done
+[brain] P2-rationale done
+[brain] P3-speculative done
+[brain] P4-superseded done
+[brain] P5-conflict done
+[brain] P6-rejected done
+[brain] P7-preference-crossproject done
+[brain] P8-isolation done
+[brain] P9-isolation-constraint done
+[brain] P10-recent-decision done
+[brain] wrote ~/github/omp-bots/tests/memory-eval/results/brain.json usage {'input': 116, 'output': 26068, 'cacheRead': 1180009, 'cacheWrite': 83494, 'costUsd': 1.4258, 'requests': 58}
+[brain] R1-midconversation done
+[brain] R2-noise-decision done
+[brain] R3-noise-superseded done
+[brain] R4-changed-twice done
+[brain] R5-noise-isolation done
+[brain] R6-noise-speculative done
+[brain] round2 written

@@ -1,0 +1,195 @@
+# omp-bots
+
+Persistent named agents for [oh-my-pi](https://github.com/can1357/oh-my-pi) (`omp`). Each agent is
+an omp profile with its own identity, one fixed conversation per project that survives restarts,
+and a Markdown library on disk that holds what it remembers. The first agent is a project manager
+(PM) that plans with you, delegates to omp workers and works in GitLab.
+
+You open an agent from a button, palette command or shortcut in [Tern](https://tern.so), or from
+any shell with `omp-bots`. Clicking again never starts a second copy and never interrupts it.
+
+## Requirements
+
+- `omp` 19.4.7 or later, logged in under your default profile
+- Bun, `jq`, `flock`, `uuidgen`, `git`, `rsync`, `curl`
+- systemd user services, for the loopback auth broker (optional: `--no-broker`)
+- Tern, for the button (optional)
+- `glab`, for GitLab work (optional)
+
+## Install
+
+```sh
+git clone https://github.com/NormalTechGuy/omp-bots ~/Projects/omp-bots && cd ~/Projects/omp-bots
+./install.sh --dry-run    # print what it would do; changes nothing
+./install.sh
+```
+
+`install.sh` is safe to rerun. It:
+
+- copies the application to `~/.local/share/omp-bots` and links `~/.local/bin/omp-bots`;
+- writes `~/.config/omp-bots/config.json` from `config.example.json` only if you have none;
+- for every agent in the config (or only those named with `--agent <id>`, repeatable), creates the
+  omp profile `~/.omp/profiles/<profile>`, installs its personality, worker roles and playbooks
+  from `agents/<template>/`, links the omp-bots extension into the profile
+  (`agent/extensions/omp-bots`), renders its identity with its SOUL (see below) and creates its
+  library folder;
+- writes the profile's settings from `agents/<template>/config.yml` only when the profile has none.
+  For an existing profile it only adds settings the profile does not have yet and never changes
+  one it has: the agent may have tuned them, and a settings change mid-conversation re-sends its
+  whole prompt;
+- starts the loopback auth broker (`omp-bots-auth-broker.service` on `127.0.0.1:18765`), so the
+  agent's profile uses the logins of your default profile without copying them. If an
+  `omp-pm-auth-broker.service` from an earlier install is already running, it is reused;
+- links the Tern plugin when `tern` is on your PATH (skip with `--no-tern`);
+- ends with `omp-bots doctor`.
+
+Files it replaces are backed up under `~/.local/state/omp-bots/backups/<timestamp>/`.
+
+Then place the button: Tern palette → **Edit widgets…** → add the agent (for example **PM**). Tern
+lets plugins offer widgets, but only you place them.
+
+## Configure
+
+`~/.config/omp-bots/config.json` is yours; the installer never overwrites it.
+
+| Key | Meaning |
+| --- | --- |
+| `version` | Always `1` |
+| `library` | Root of the Markdown library (default `~/Agents`) |
+| `defaultAgent` | Agent `omp-bots` opens when you do not name one |
+| `agents.<id>` | One persistent agent; the id is lowercase letters, digits and `-` |
+| `agents.<id>.name` | What the agent calls itself and what Tern shows |
+| `agents.<id>.profile` | omp profile name (default: the id) |
+| `agents.<id>.folder` | Its folder in the library (default: its name) |
+| `agents.<id>.template` | Template under `agents/` in this repository (default: the id) |
+| `agents.<id>.model`, `.thinking` | Model and reasoning level for the agent itself (`omp models` lists models) |
+| `agents.<id>.defaultProject` | Project opened until you switch |
+| `agents.<id>.projects.<p>.path` | The project's repository; the agent works there |
+| `agents.<id>.projects.<p>.gitlab` | GitLab project path, for the agent's information |
+| `agents.<id>.projects.<p>.rules` | Repository files the agent reads word for word at the start of each session (for example `docs/decisions.md`) |
+| `agents.<id>.projects.<p>.docs` | Globs of repository documents to make searchable |
+| `agents.<id>.env` | Environment for the agent and its workers, for example `GLAB_CONFIG_DIR` for its own GitLab login |
+| `agents.<id>.tern.label`, `.keys` | What Tern shows for the agent (button, palette, messages; default its name) and its default shortcut (Tern's keybinding settings override it) |
+| `agents.<id>.context`, `.observer`, `.brain` | Tuning for the context engine, note-taker and search; defaults in `src/core/types.ts` |
+
+Other omp settings, such as the worker models, live in the profile:
+`omp --profile pm config set …` or `~/.omp/profiles/pm/agent/config.yml`. After you change `name`
+or `folder`, the next launch re-renders the identity (`omp-bots render` does it at once). Another
+agent is another entry under `agents`, with its template under `agents/<template>/`.
+
+## The agent's SOUL
+
+Each agent's character, values and way of working with you are in `~/Agents/<folder>/SOUL.md`.
+The first launch copies it from the template (`agents/<template>/SOUL.md`); from then on it is
+yours, and nothing overwrites it. When a conversation opens, the launcher renders it into the
+agent's system prompt (comments and front matter are left out), so an edit applies from the next
+conversation; `omp-bots render` applies it at once. How the agent uses its memory, projects and
+workers is part of omp-bots (`agents/<template>/APPEND_SYSTEM.md.tpl`), so the SOUL need not
+repeat it. Facts the agent should always know about your setup, such as your forge's address and
+the agent's user there, can go in a section of their own.
+
+GitLab: give the agent its own GitLab user with only the project memberships it needs, log `glab`
+in as that user into a directory of its own (`GLAB_CONFIG_DIR=~/.config/omp-bots/glab-cli glab auth
+login`), and set the same `GLAB_CONFIG_DIR` under the agent's `env`. `omp-bots doctor` checks it.
+
+## Use
+
+- **Open**: click the button, run the palette command **Open PM**, or press **Ctrl+Alt+P**. It
+  focuses the agent if its pane is open, brings it back if it is parked, and otherwise reopens its
+  saved conversation (or starts the first one).
+- **New conversation**: palette **PM: new conversation**, or the button's card. Nothing is
+  interrupted if the agent is busy. The previous conversation is kept: `omp-bots sessions` lists
+  it and `/resume` reopens it.
+- **Switch project**: palette **PM: switch project…**. Each project has its own conversation;
+  memories marked for all projects apply everywhere.
+- Hover the button for status (● working, ? waiting for you, ○ not running) and actions.
+
+From any shell:
+
+| Command | What it does |
+| --- | --- |
+| `omp-bots [run] [--agent A] [--project P]` | Open the agent's conversation for the project in this terminal |
+| `omp-bots run --new` | Start a new conversation; the old one moves to the history |
+| `omp-bots run --restore FILE` / `--resume FILE` | Open a specific omp session file |
+| `omp-bots run -- ARGS…` | Pass further arguments to omp |
+| `omp-bots status [--json]` | Running or not, and the current session id |
+| `omp-bots sessions [--json]` | This project's conversations, current one marked |
+| `omp-bots projects [--json]` | Configured projects, current one marked |
+| `omp-bots use PROJECT` | Make PROJECT the one that opens by default |
+| `omp-bots render` | Rewrite the identity from the template now |
+| `omp-bots doctor` | Check the installation |
+
+Only one copy runs per agent and project: a second `run` exits with status 3 and tells you so.
+
+## The library and Obsidian
+
+Each agent keeps its memory as plain Markdown with YAML front matter under the library, by
+default `~/Agents/<agent folder>/`: one note per memory, daily logs, session notes, open threads
+per project, its SOUL, and `~/Agents/_shared/Owner.md` for preferences that apply to every agent. The
+library is a git repository the agent commits to; derived files (the search index) live in
+`~/Agents/.omp-bots/` and are not committed.
+
+The library is your view of the agent's memory. Edit any note and your edit wins over what the
+agent wrote. Memories the note-taker proposes wait as candidates until you confirm them.
+
+Obsidian is optional: open the library folder as a vault to browse it, follow `[[links]]` and see
+the graph. No Obsidian plugin is needed, and Obsidian does not need to be running.
+
+## Remove
+
+```sh
+./uninstall.sh            # remove the launcher, Tern plugin, extension links, broker unit and app copy
+./uninstall.sh --purge    # also delete ~/.config/omp-bots and ~/.local/state/omp-bots
+```
+
+Neither removes the library or the omp profiles (settings and conversations); delete those
+yourself if you want them gone. If you set up a GitLab user for an agent, revoke its token in
+GitLab.
+
+## How it works
+
+```
+Tern button / palette / omp-bots CLI
+  └─ omp-bots run --agent A --project P        one conversation per (agent, project), one copy at a time
+       └─ omp --profile A --session-id …       identity, worker roles, playbooks from agents/<template>/
+            └─ omp-bots extension
+                 ├─ context engine            old tool output → pointers at monotonic cuts (prompt-cache friendly)
+                 ├─ brain                     one search over memories, notes, past conversations, project docs
+                 ├─ memory                    brain_remember / brain_update → Markdown notes with a lifecycle
+                 ├─ fixed block               owner preferences + project rule files, frozen per conversation
+                 ├─ fold                      omp's compaction summary replaced by the library notes
+                 └─ note-taker                daily log, open threads, session notes, candidates (cheap model, capped)
+```
+
+| Capability | Native in omp / Tern | Configured | New code here |
+| --- | --- | --- | --- |
+| Named profile, fixed session id, restore, session lease | omp | profile per agent | launcher: pointer and lock |
+| Identity and personality | `PERSONALITY.md`, `APPEND_SYSTEM.md` | `agents/<template>/`, the agent's `SOUL.md` | template render |
+| Credentials | omp auth broker | loopback unit, token symlink | |
+| Workers, isolation, async results | omp `task`, isolation, async jobs | worker roles, `pm-workers` skill | memory-write gate for workers |
+| GitLab | `glab`, omp `gitlab` tool | agent's own GitLab user, `pm-gitlab` skill | |
+| Conversation trimming | `context` hook | thresholds in config | `src/context` |
+| Compaction | `session_before_compact` hook | | `src/context/fold.ts` |
+| Long-term memory and search | | | `src/memory`, `src/library`, `src/brain` |
+| Local embeddings | omp's embedding worker | model name | `src/embed` (client) |
+| Note-taker | model registry, `completeSimple` | model, daily cap | `src/observer` |
+| Button, palette, shortcut, status | Tern plugin SDK | label, keys | `tern-plugin/window.luau` |
+
+Design and reasons: [docs/design.md](docs/design.md), [docs/decisions.md](docs/decisions.md).
+Measurements: [docs/evidence.md](docs/evidence.md).
+
+## Development
+
+```sh
+bun install          # type definitions only; nothing is needed at runtime
+bun run check        # TypeScript
+bun test tests/unit  # unit tests (no network, no omp)
+bun scripts/replay-session.ts <session.jsonl>   # prompt-cache cost of a real session: omp as is vs the context engine
+```
+
+Live tests against a real model run on a separate profile: `tests/live/smoke.py`,
+`tests/memory-eval/`, `tests/behavior/`. Set `OMP_BOTS_TRACE=/path/to/trace.log` for a per-hook trace.
+
+## License
+
+MIT; see [LICENSE](LICENSE).

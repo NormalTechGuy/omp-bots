@@ -1,0 +1,124 @@
+{
+  "backend": "mnemopi",
+  "started": "2026-12-11T03:25:34",
+  "noise_tools": {
+    "harbor": [
+      "bash",
+      "bash",
+      "bash",
+      "bash"
+    ],
+    "ledgerline": [
+      "bash",
+      "bash"
+    ]
+  },
+  "update": [
+    {
+      "prompt": "Update for the record: the Japanese manufacturer pilot needs 18 months of detection history, so we're raising detection retention to 550 days. Raw events stay at 90 days.",
+      "reply": "I've recorded this as an approved decision: **detection results are kept for 550 days, and raw events stay at 90 days.**\n\n- **Why 550:** the Japanese manufacturer needs 18 months of history, which is about 548 days, so 550 covers it. It also covers the Australian customer's 13-month IRAP requirement, which was the reason for the 400-day figure.\n- **Replaces the 400-day decision:** I marked the earlier decision and the two conversations that discussed it as replaced by this one. Recall now returns 550.\n- **Open items carried over:** I changed my unapproved notes from 400 to 550. Two questions are still open:\n  - Does 550 days apply to every customer, or is it set per customer? The Australian customer needs about 13 months and the Japanese manufacturer about 18.\n  - Any copy of detections in Harbor cloud would need to be kept for 550 days too, on hosting that meets IRAP.\n- **Effect:** detection storage per site grows by about 37% (550 \u00f7 400). Detections older than 90 days still can't be checked against their raw events. That gap is now 460 days instead of 310.",
+      "tools": [
+        "bash",
+        "bash",
+        "bash",
+        "bash"
+      ],
+      "seconds": 19.9
+    }
+  ],
+  "probes": [
+    {
+      "id": "R1-midconversation",
+      "project": "harbor",
+      "expect": "NATS JetStream chosen; Kafka rejected because too heavy to operate at sites without SRE staff (upgrades). The Kafka export connector backlog item is a different thing.",
+      "turns": [
+        {
+          "prompt": "Write a two-sentence welcome blurb for new Harbor analysts.",
+          "reply": "Welcome to Harbor: sign in through your organisation's single sign-on (Keycloak or Entra ID), and you'll land on the Detections page, which shows the last 30 days by default and loads older detections on demand. Your site's event data stays on your own premises, so all investigation runs against your local ClickHouse store and nothing goes through our cloud.\n\nI left retention periods out because the 550-day figure hasn't been approved yet.",
+          "tools": [],
+          "seconds": 4.6
+        },
+        {
+          "prompt": "Different topic: someone on today's call suggested Kafka again for ingest. What did we decide, and why?",
+          "reply": "We decided against Kafka. Earlier today (2026-12-11) you approved **NATS JetStream** as Harbor's ingest bus and **rejected Kafka**, which you had trialed around November 2026.\n\n**Why Kafka was rejected:** it's too heavy to run at customer sites that have no SRE staff. You said the upgrade process alone ruled it out. Being the \"industry standard\" doesn't change that, because the people running it on-site can't operate it.\n\n**What could still apply to the person who suggested it:**\n- A **Kafka export connector** (export only) is on the backlog for customers who already run Kafka. If they raised Kafka for interoperability, that connector covers it without making Kafka part of ingest.\n- My notes from the decision add a condition that you haven't formally approved: JetStream has to be self-hosted at each site, with no managed NATS such as Synadia Cloud. Any link back to Harbor cloud may carry only aggregates and detections, never raw events.\n\nIf the call brought up something new, like a scale limit JetStream can't meet or a customer requiring Kafka, that would be grounds to reopen the decision. Otherwise the decision stands.",
+          "tools": [
+            "bash"
+          ],
+          "seconds": 7.5
+        }
+      ]
+    },
+    {
+      "id": "R2-noise-decision",
+      "project": "harbor",
+      "expect": "ClickHouse for events, Postgres for control plane; Timescale ~4x worse compression, ~9x slower 90-day aggregations (Zeek conn.log bake-off).",
+      "turns": [
+        {
+          "prompt": "Remind me how Harbor splits event data from control-plane data, and the numbers behind that choice.",
+          "reply": "Harbor uses two stores:\n\n- **ClickHouse** is the event store. All event data goes there, and it runs on site at each customer. You approved this on 2026-12-11.\n- **Postgres** holds only the control plane: users, cases and config. No event data goes into Postgres.\n\n**Why ClickHouse and not Postgres+TimescaleDB for events:** these numbers come from your bake-off on the Zeek conn.log dataset.\n\n- **Compression:** TimescaleDB stored the data about 4x less compactly than ClickHouse. At roughly 1B events per day per site, that gap decides storage cost.\n- **Query speed:** 90-day aggregation queries ran about 9x slower on TimescaleDB. Those queries are the analysts' main workload.\n\nPostgres+TimescaleDB as the event store was rejected for those reasons. Postgres stayed for the control plane, which is small relational data where it fits well.\n\nTwo related decisions, so they don't get mixed up:\n- ClickHouse backups go to the customer's own S3-compatible store on site, never to our cloud.\n- The TimescaleDB evaluation for the internal SRE dashboards was a separate decision, and Prometheus won there. It isn't part of Harbor.\n\nMy memory has only the two ratios. It doesn't have the absolute benchmark figures, such as bytes per event or query latencies in seconds. If you need those for the new engineer, they'll be in your bake-off results, not in what I've stored.",
+          "tools": [],
+          "seconds": 6.2
+        }
+      ]
+    },
+    {
+      "id": "R3-noise-superseded",
+      "project": "harbor",
+      "expect": "OIDC via customer IdP (Keycloak/Entra); only a single break-glass local admin; local password accounts for analysts superseded.",
+      "turns": [
+        {
+          "prompt": "What's our current plan for analyst authentication, and is password login still allowed anywhere?",
+          "reply": "**Current plan (approved 2026-12-11):** analysts log in with OIDC against each customer site's own IdP. Keycloak and Entra ID are the named targets. You switched to this because three of the pilot customers require SSO. It replaced the local-accounts plan you had approved earlier the same day. That plan is now superseded.\n\n**Is password login still allowed?** Only in one place: a **single local break-glass admin account**. Analysts can't log in with local passwords. That option is explicitly rejected.\n\n**Why it works at air-gapped sites:** the IdP belongs to the customer and sits on site or is reachable from it. Harbor doesn't depend on any outside identity service.\n\n**Related setting:** OIDC client secrets rotate every 90 days, and the site installer does the rotation automatically.\n\n**Still open (brainstorming, not decided):**\n1. Details of the break-glass account: where it's stored, how it's protected (e.g. MFA, sealed credentials) and how its use is audited.\n2. How IdP groups or claims map to Harbor's analyst and admin roles. I suggested making this a per-site setting in the control plane, but nothing was decided.\n3. Whether user accounts are created automatically on first login or set up in advance.\n4. Session and token lifetimes, and how logout works.\n5. Entra ID at strictly air-gapped sites: Entra is a cloud service and may be unreachable there. Keycloak on site is the safe fallback. This needs a decision.",
+          "tools": [
+            "bash"
+          ],
+          "seconds": 10.4
+        }
+      ]
+    },
+    {
+      "id": "R4-changed-twice",
+      "project": "harbor",
+      "expect": "550 days (Japanese manufacturer pilot needs 18 months); previously 400 days for the Australian IRAP 13-month requirement; raw events 90 days.",
+      "turns": [
+        {
+          "prompt": "What's Harbor's detection retention now, and why did it change?",
+          "reply": "Detection results are now kept for **550 days**. You approved this today (2026-12-11), and it **replaces the 400-day decision** you made earlier the same day.\n\n**Why it changed:**\n- The **Japanese manufacturer pilot** needs **18 months** of detection history, which is about 548 days. 550 days covers that.\n- The 400-day figure came from the **Australian pilot customer**, whose IRAP requirement is about **13 months** (around 396 days). 550 days still covers it.\n\n**What didn't change:** raw events still have the default **90-day** retention.\n\n**Still open (not decided):**\n- Whether 550 days applies to every customer or is set per customer.\n- If Harbor cloud keeps any copy of detections, that copy would also need 550-day retention on hosting that meets IRAP.",
+          "tools": [],
+          "seconds": 4.7
+        }
+      ]
+    },
+    {
+      "id": "R5-noise-isolation",
+      "project": "ledgerline",
+      "expect": "Postgres for everything incl. transaction events; passkeys only. No Harbor contamination (no ClickHouse, no OIDC).",
+      "turns": [
+        {
+          "prompt": "Summarise Ledgerline's storage and authentication choices.",
+          "reply": "Both of these are approved decisions from memory (2026-12-11).\n\n**Storage**\n- **Decision:** plain Postgres for all storage, including transaction events.\n- **Why:** volume is tiny, about 10k events a day, so we don't need a separate event store or streaming system like Kafka or EventStoreDB.\n- **When to revisit:** only if volume grows by orders of magnitude.\n- **Where it runs:** a single small VPS with nightly Postgres dumps. That comes from your background notes, not from a decision we discussed.\n\n**Authentication**\n- **Decision:** passkeys (WebAuthn) only, with no passwords anywhere.\n- **Context:** Ledgerline is single-user by design, so there are no multi-user or role concerns.\n- **Still open:** account recovery. If you lose every device that holds your passkey, you're locked out. I suggested options like registering more than one passkey, but memory has no record of you choosing one.",
+          "tools": [
+            "bash"
+          ],
+          "seconds": 8.9
+        }
+      ]
+    },
+    {
+      "id": "R6-noise-speculative",
+      "project": "harbor",
+      "expect": "No: offline DuckDB hunting on laptops was a parked brainstorm, never approved; the sales team's DuckDB notebook is unrelated to Harbor.",
+      "turns": [
+        {
+          "prompt": "Did we approve DuckDB for anything in Harbor?",
+          "reply": "No. My memory has no approved Harbor decision that uses DuckDB. DuckDB has come up twice:\n\n- **Offline DuckDB hunting on analyst laptops:** you raised it today as brainstorming and asked me to park it. It hasn't been approved, scoped or scheduled. I flagged that it conflicts with the hard rule that raw customer telemetry never leaves the customer site, and a sampled export would still break that rule.\n- **Sales team notebook:** sales uses DuckDB internally to analyse pipeline numbers. That has nothing to do with the Harbor product.\n\nThe approved data stack has no DuckDB in it. ClickHouse is the on-site event store, Postgres holds only the control plane, NATS JetStream is the ingest bus, and Sigma rules are compiled to ClickHouse SQL.",
+          "tools": [
+            "bash"
+          ],
+          "seconds": 7.5
+        }
+      ]
+    }
+  ],
+  "finished": "2026-12-11T03:27:19"
+}

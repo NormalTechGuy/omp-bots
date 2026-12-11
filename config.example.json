@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "library": "~/Agents",
+  "defaultAgent": "pm",
+  "agents": {
+    "pm": {
+      "name": "PM",
+      "profile": "pm",
+      "model": "anthropic/claude-opus-5-5",
+      "thinking": "high",
+      "defaultProject": "acme-api",
+      "projects": {
+        "acme-api": {
+          "path": "~/Projects/acme-api",
+          "gitlab": "acme/acme-api",
+          "rules": ["docs/decisions.md"],
+          "docs": ["docs/**/*.md", "README.md"]
+        }
+      },
+      "tern": {
+        "label": "PM",
+        "keys": ["ctrl+alt+p"]
+      }
+    }
+  }
+}

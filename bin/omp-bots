@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# omp-bots: start, find and manage persistent named omp agents (the project
+# manager by default). A thin launcher over native omp features: a named
+# profile, a deterministic --session-id, --restore/--resume, and the session
+# lease. One running process per (agent, project), enforced with flock.
+#
+#   omp-bots [run] [--agent A] [--project P] [--new] [--restore FILE | --resume FILE] [-- OMP_ARGS...]
+#   omp-bots status   [--agent A] [--project P] [--json]
+#   omp-bots sessions [--agent A] [--project P] [--json]
+#   omp-bots projects [--agent A] [--json]
+#   omp-bots use PROJECT [--agent A]       # make PROJECT the one `run` opens by default
+#   omp-bots render   [--agent A]          # write the profile's identity file from the template and the agent's SOUL
+#   omp-bots doctor   [--agent A]
+#
+# Exit codes: 0 ok, 1 error, 2 bad arguments, 3 already running.
+set -euo pipefail
+
+CONFIG=${OMP_BOTS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/omp-bots/config.json}
+STATE_ROOT=${OMP_BOTS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omp-bots}
+SHARE=${OMP_BOTS_SHARE:-${XDG_DATA_HOME:-$HOME/.local/share}/omp-bots}
+OMP_BIN=${OMP_BOTS_OMP:-omp}
+BROKER_URL=http://127.0.0.1:18765
+
+die() { printf 'omp-bots: %s\n' "$1" >&2; exit "${2:-1}"; }
+expand() { local p=$1; [[ $p == "~" || $p == "~/"* ]] && p="$HOME${p:1}"; printf '%s' "$p"; }
+absolute() { local p; p=$(expand "$1"); [[ $p == /* ]] || p="$PWD/$p"; printf '%s' "$p"; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required but not on PATH"; }
+need jq
+need flock
+[ -f "$CONFIG" ] || die "no config at $CONFIG (run install.sh, or copy config.example.json there)"
+jq -e '.agents | type == "object"' "$CONFIG" >/dev/null 2>&1 || die "$CONFIG is not valid JSON with an \"agents\" object"
+
+cmd=run
+case "${1:-}" in run|status|sessions|projects|use|render|doctor) cmd=$1; shift ;; esac
+
+agent="" project="" json=0 new=0 restore="" resume=""
+extra=()
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--agent|--project|--restore|--resume) [ $# -ge 2 ] || die "$1 needs a value" 2 ;;
+	esac
+	case "$1" in
+	--agent) agent=$2; shift 2 ;;
+	--project) project=$2; shift 2 ;;
+	--json) json=1; shift ;;
+	--new) new=1; shift ;;
+	--restore) restore=$2; shift 2 ;;
+	--resume) resume=$2; shift 2 ;;
+	--) shift; extra=("$@"); break ;;
+	-*) die "unknown argument: $1" 2 ;;
+	*) { [ "$cmd" = use ] && [ -z "$project" ]; } || die "unknown argument: $1" 2; project=$1; shift ;;
+	esac
+done
+[ -z "$restore" ] || [ -z "$resume" ] || die "--restore and --resume exclude each other" 2
+
+cfg() { jq -r --arg a "$agent" "$1" "$CONFIG"; }
+agent=${agent:-$(jq -r '.defaultAgent // (.agents | keys[0]) // empty' "$CONFIG")}
+[ -n "$agent" ] || die "no agents configured in $CONFIG"
+[ "$(cfg '.agents[$a] != null')" = true ] || die "agent '$agent' is not in $CONFIG"
+[[ $agent =~ ^[a-z][a-z0-9-]*$ ]] || die "agent id '$agent' must match ^[a-z][a-z0-9-]*$"
+sdir="$STATE_ROOT/$agent"
+mkdir -p "$sdir"
+# Project: --project, else the one chosen with `omp-bots use` (Tern's project switcher), else the default.
+if [ -z "$project" ] && [ -s "$sdir/current-project" ]; then project=$(head -n1 "$sdir/current-project"); fi
+project=${project:-$(cfg '.agents[$a].defaultProject // (.agents[$a].projects // {} | keys[0]) // empty')}
+[ -n "$project" ] || die "agent '$agent' has no projects in $CONFIG"
+[ "$(jq -r --arg a "$agent" --arg p "$project" '.agents[$a].projects[$p] != null' "$CONFIG")" = true ] ||
+	die "project '$project' is not configured for agent '$agent' (configured: $(cfg '.agents[$a].projects // {} | keys | join(", ")'))"
+[[ $project =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "project id '$project' is not a safe name"
+
+profile=$(cfg '.agents[$a].profile // $a')
+name=$(cfg '.agents[$a].name // $a')
+template=$(cfg '.agents[$a].template // $a')
+model=$(cfg '.agents[$a].model // empty')
+thinking=$(cfg '.agents[$a].thinking // empty')
+pdir=$(expand "$(jq -r --arg a "$agent" --arg p "$project" '.agents[$a].projects[$p].path' "$CONFIG")")
+library_root=$(absolute "$(jq -r '.library // "~/Agents"' "$CONFIG")")
+library_dir="$library_root/$(cfg '.agents[$a].folder // .agents[$a].name // $a')"
+agent_dir="$HOME/.omp/profiles/$profile/agent"
+soul_file="$library_dir/SOUL.md"
+soul_template="$SHARE/agents/$template/SOUL.md"
+pointer="$sdir/$project.json"
+lockfile="$sdir/$project.lock"
+
+# Pointer file: {sessionId, sessionFile, startedAt, history:[{sessionId, startedAt, endedAt}]}.
+# The omp-bots extension keeps sessionId/sessionFile current when the session
+# changes inside omp (/new, /resume, fork).
+read_pointer() { if [ -f "$pointer" ]; then jq -r ".$1 // empty" "$pointer"; fi; }
+write_pointer() { # $1 = jq program, rest = --arg pairs
+	local prog=$1; shift
+	local cur='{}'; [ -f "$pointer" ] && cur=$(cat "$pointer")
+	printf '%s' "$cur" | jq "$@" "$prog" > "$pointer.tmp" && mv "$pointer.tmp" "$pointer"
+}
+
+lease_held() { # sessionId -> 0 when a live omp process owns its lease
+	local id=$1
+	[ -n "$id" ] || return 1
+	"$OMP_BIN" session lease --json -- "$id" 2>/dev/null | jq -e --arg id "$id" '.held | index($id) != null' >/dev/null 2>&1
+}
+
+running() { # 0 when a launcher-started process holds the lock
+	[ -f "$lockfile" ] || return 1
+	! flock -n -x "$lockfile" true 2>/dev/null
+}
+
+# Identity: agents/<template>/APPEND_SYSTEM.md.tpl with the agent's SOUL
+# (<library>/<folder>/SOUL.md, copied from agents/<template>/SOUL.md when the
+# agent has none yet) in place of the {{SOUL}} line, front matter and HTML
+# comments left out, and {{NAME}}, {{CONFIG}} and {{LIBRARY}} replaced
+# literally. The output is rewritten only when it changes, so its bytes (and
+# the provider's prompt cache over them) stay stable across launches.
+render_identity() {
+	local tpl="$SHARE/agents/$template/APPEND_SYSTEM.md.tpl" out="$agent_dir/APPEND_SYSTEM.md" soul="" tmp
+	[ -f "$tpl" ] || return 0
+	if [ ! -f "$soul_file" ] && [ -f "$soul_template" ]; then
+		mkdir -p "$library_dir" && cp "$soul_template" "$soul_file" ||
+			printf 'omp-bots: could not create %s; using the template SOUL\n' "$soul_file" >&2
+	fi
+	if [ -f "$soul_file" ]; then soul=$soul_file; elif [ -f "$soul_template" ]; then soul=$soul_template; fi
+	mkdir -p "$agent_dir"
+	tmp=$(mktemp "$agent_dir/.APPEND_SYSTEM.md.XXXXXX")
+	NAME="$name" CONFIG_PATH="$CONFIG" LIBRARY="$library_dir" SOUL_FILE="$soul" awk '
+		function rep(s, k, v,   out, i) {
+			out = ""
+			while ((i = index(s, k)) > 0) { out = out substr(s, 1, i - 1) v; s = substr(s, i + length(k)) }
+			return out s
+		}
+		function fill(s) { return rep(rep(rep(s, "{{NAME}}", ENVIRON["NAME"]), "{{CONFIG}}", ENVIRON["CONFIG_PATH"]), "{{LIBRARY}}", ENVIRON["LIBRARY"]) }
+		# The SOUL without front matter or comments, blank-line runs collapsed, trimmed.
+		function soul(   f, s, line, i, j, n, k, lines, out, blank) {
+			f = ENVIRON["SOUL_FILE"]
+			if (f == "") return ""
+			s = ""
+			while ((getline line < f) > 0) s = s line "\n"
+			close(f)
+			if (substr(s, 1, 4) == "---\n" && (j = index(substr(s, 5), "\n---\n")) > 0) s = substr(s, j + 9)
+			while ((i = index(s, "<!--")) > 0 && (j = index(substr(s, i + 4), "-->")) > 0) s = substr(s, 1, i - 1) substr(s, i + j + 6)
+			n = split(s, lines, "\n")
+			out = ""; blank = 0
+			for (k = 1; k <= n; k++) {
+				if (lines[k] ~ /^[ \t]*$/) { blank = 1; continue }
+				if (out != "") out = out (blank ? "\n\n" : "\n")
+				out = out lines[k]; blank = 0
+			}
+			return out
+		}
+		$0 == "{{SOUL}}" { s = soul(); if (s != "") print fill(s); next }
+		{ print fill($0) }
+	' "$tpl" > "$tmp"
+	if ! cmp -s "$tmp" "$out" 2>/dev/null; then mv "$tmp" "$out"; else rm -f "$tmp"; fi
+}
+
+status_json() {
+	local sid held=false run=false
+	sid=$(read_pointer sessionId)
+	if running; then run=true; fi
+	if lease_held "$sid"; then held=true; fi
+	jq -n --arg agent "$agent" --arg name "$name" --arg project "$project" --arg path "$pdir" \
+		--arg sid "$sid" --arg sfile "$(read_pointer sessionFile)" --argjson running "$run" --argjson leased "$held" \
+		'{agent:$agent, name:$name, project:$project, path:$path, sessionId:(if $sid == "" then null else $sid end), sessionFile:(if $sfile == "" then null else $sfile end), running:$running, sessionLeased:$leased}'
+}
+
+case "$cmd" in
+status)
+	if [ $json = 1 ]; then status_json; else status_json | jq -r '"\(.name) [\(.agent)/\(.project)] \(if .running then "running" elif .sessionLeased then "session open elsewhere" else "not running" end); session \(.sessionId // "none")"'; fi
+	exit 0 ;;
+projects)
+	if [ $json = 1 ]; then jq --arg a "$agent" --arg cur "$project" '.agents[$a].projects | to_entries | map({id:.key, path:.value.path, gitlab:(.value.gitlab // null), current:(.key==$cur)})' "$CONFIG"
+	else jq -r --arg a "$agent" --arg cur "$project" '.agents[$a].projects | to_entries[] | "\(if .key==$cur then "*" else " " end) \(.key)\t\(.value.path)"' "$CONFIG"; fi
+	exit 0 ;;
+sessions)
+	if [ ! -f "$pointer" ]; then [ $json = 1 ] && echo '[]'; exit 0; fi
+	if [ $json = 1 ]; then jq '[.history[]?] + (if .sessionId then [{sessionId, startedAt, current:true}] else [] end)' "$pointer"
+	else jq -r '(.history[]? | "  \(.sessionId)  \(.startedAt // "")"), (select(.sessionId) | "* \(.sessionId)  (current)")' "$pointer"; fi
+	exit 0 ;;
+use)
+	printf '%s\n' "$project" > "$sdir/current-project.tmp" && mv "$sdir/current-project.tmp" "$sdir/current-project"
+	echo "$name now opens project $project ($pdir)"; exit 0 ;;
+render)
+	[ -f "$SHARE/agents/$template/APPEND_SYSTEM.md.tpl" ] || die "no identity template at $SHARE/agents/$template/APPEND_SYSTEM.md.tpl"
+	render_identity; echo "rendered $agent_dir/APPEND_SYSTEM.md"; exit 0 ;;
+doctor)
+	ok() { printf '  ok    %s\n' "$*"; }
+	bad() { printf '  FAIL  %s\n' "$*"; }
+	info() { printf '  info  %s\n' "$*"; }
+	echo "omp-bots doctor: agent $agent, project $project"
+	if command -v "$OMP_BIN" >/dev/null; then ok "omp: $("$OMP_BIN" --version 2>/dev/null)"; else bad "omp not found"; fi
+	if [ -d "$agent_dir" ]; then ok "profile $profile at $agent_dir"; else bad "profile dir missing: $agent_dir"; fi
+	if grep -qs "${BROKER_URL#http://}" "$agent_dir/config.yml"; then
+		if [ -L "$HOME/.omp/profiles/$profile/auth-broker.token" ]; then ok "broker token linked (not copied)"; else bad "broker token link missing: $HOME/.omp/profiles/$profile/auth-broker.token"; fi
+		if curl -fsS -m 3 "$BROKER_URL/v1/healthz" >/dev/null 2>&1; then ok "auth broker answering on ${BROKER_URL#http://}"
+		else bad "auth broker not answering (systemctl --user status omp-bots-auth-broker)"; fi
+	else
+		info "profile does not use the auth broker; it logs in on its own (omp --profile $profile)"
+	fi
+	ext="$agent_dir/extensions/omp-bots"
+	if [ -L "$ext" ] && [ -f "$ext/package.json" ]; then ok "extension linked: $ext -> $(readlink "$ext")"; else bad "extension not linked into the profile: $ext (run install.sh)"; fi
+	if [ -f "$SHARE/agents/$template/APPEND_SYSTEM.md.tpl" ]; then ok "identity template $template"; else bad "identity template missing: $SHARE/agents/$template/APPEND_SYSTEM.md.tpl"; fi
+	if [ -f "$soul_file" ]; then ok "SOUL $soul_file"
+	elif [ -f "$soul_template" ]; then info "no SOUL yet; the next launch copies agents/$template/SOUL.md to $soul_file"
+	else info "no SOUL at $soul_file and no template SOUL"; fi
+	if [ -d "$library_dir" ] && [ -w "$library_dir" ]; then ok "library folder $library_dir (writable)"
+	elif [ -d "$library_dir" ]; then bad "library folder not writable: $library_dir"
+	else bad "library folder missing: $library_dir"; fi
+	index="$library_root/.omp-bots/$agent.sqlite"
+	if [ -f "$index" ]; then info "brain index $index"; else info "brain index not built yet ($index; the agent builds it on start)"; fi
+	if [ -d "$pdir" ]; then ok "project dir $pdir"; else bad "project dir missing: $pdir"; fi
+	gl=$(expand "$(cfg '.agents[$a].env.GLAB_CONFIG_DIR // empty')")
+	if [ -n "$gl" ]; then
+		if (cd "$pdir" 2>/dev/null && GLAB_CONFIG_DIR="$gl" glab auth status >/dev/null 2>&1); then ok "glab authenticated with $gl"; else bad "glab not authenticated with $gl"; fi
+	fi
+	status_json | jq -r '"  info  running=\(.running) session=\(.sessionId // "none")"'
+	exit 0 ;;
+esac
+
+# --- run ---------------------------------------------------------------------
+need uuidgen
+[ -d "$pdir" ] || die "project directory $pdir does not exist"
+
+# Phase 1: hold the lock while preparing, so two launches cannot both proceed.
+exec 9>>"$lockfile"
+if ! flock -n -x 9; then
+	printf '\n  %s is already running for project %s.\n  Open its existing pane instead (Tern: "Open %s").\n\n' "$name" "$project" "$name" >&2
+	exit 3
+fi
+
+sid=$(read_pointer sessionId)
+now=$(date -u +%FT%TZ)
+if [ -n "$restore$resume" ]; then
+	: # Tern (or the user) names the session file; the extension updates the pointer once it opens.
+elif [ $new = 1 ] || [ -z "$sid" ]; then
+	newid=$(uuidgen | tr 'A-Z' 'a-z')
+	write_pointer '(if .sessionId then .history = ((.history // []) + [{sessionId:.sessionId, startedAt:.startedAt, endedAt:$now}]) else . end) | .sessionId=$id | .sessionFile=null | .startedAt=$now' --arg id "$newid" --arg now "$now"
+	sid=$newid
+fi
+if [ -z "$restore$resume" ] && lease_held "$sid"; then
+	die "session $sid is open in another omp process; close it there first" 3
+fi
+
+render_identity
+
+# Per-agent environment (e.g. GLAB_CONFIG_DIR for the agent's own GitLab identity).
+while IFS=$'\t' read -r k v; do
+	[ -n "$k" ] && export "$k=$(expand "$v")"
+done < <(cfg '.agents[$a].env // {} | to_entries[] | "\(.key)\t\(.value)"')
+export OMP_BOTS_AGENT="$agent" OMP_BOTS_AGENT_NAME="$name" OMP_BOTS_PROJECT="$project" OMP_BOTS_POINTER="$pointer" OMP_BOTS_CONFIG="$CONFIG"
+
+args=(--profile "$profile" --cwd "$pdir")
+[ -n "$model" ] && args+=(--model "$model")
+[ -n "$thinking" ] && args+=(--thinking "$thinking")
+if [ -n "$restore" ]; then args+=(--restore "$restore")
+elif [ -n "$resume" ]; then args+=(--resume "$resume")
+else args+=(--session-id "$sid"); fi
+
+# Phase 2: flock(1) holds the lock for omp's whole life without handing the
+# lock fd to omp or anything omp spawns (-o). Released only when omp exits.
+exec 9>&-
+exec flock -n -o -E 3 "$lockfile" "$OMP_BIN" "${args[@]}" "${extra[@]}"
