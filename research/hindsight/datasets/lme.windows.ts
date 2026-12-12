@@ -14,15 +14,26 @@
  *
  * `--pilot N` annotates only the first N dev questions and writes windows.pilot.json (prompt check; dev only).
  *
+ * `--model openai-codex/gpt-6-luna` uses luna (approved deviation, see P/prereg/deviations.md).
+ * `--agreement` (with --model luna): for every (question, few-shot order) astra already answered (read from the shim's
+ * cache, no astra call), asks luna the same request and compares (window, start, end); writes windows.agreement.json.
+ *
  * Writes P/d1-lme/windows.raw.jsonl (every call) and P/d1-lme/windows.json (per question token: window,
  * start, end, votes, split; summary with n_W on test and dev).
  */
-import { readFileSync } from "node:fs";
-import { chat, exitOnStop, type NamespaceParts } from "../harness/llm";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { type ChatMessage, chat, exitOnStop, type NamespaceParts, namespaceId } from "../harness/llm";
 import { assertPrivate, writePrivate } from "../tools/paths";
-import { ARM, D1, type D1Query, sha256 } from "./lme.common";
+import { ARM, D1, type D1Query, P, sha256 } from "./lme.common";
 
-const MODEL = "openai-codex/gpt-6.3-astra" as const;
+const ASTRA = "openai-codex/gpt-6.3-astra" as const;
+const LUNA = "openai-codex/gpt-6-luna" as const;
+type WindowModel = typeof ASTRA | typeof LUNA;
+const modelArg = process.argv.indexOf("--model");
+/** Design §4.2: astra. Approved deviation (parent, 2026-12-12; P/prereg/deviations.md): luna while astra is at capacity. */
+const MODEL: WindowModel = modelArg > 0 ? (process.argv[modelArg + 1] as WindowModel) : ASTRA;
+if (MODEL !== ASTRA && MODEL !== LUNA) throw new Error(`--model must be ${ASTRA} or ${LUNA}`);
 const PROMPT_VERSION = "A6-v1";
 const MAX_TOKENS = 1500;
 const PARALLEL = 6; // the shim enforces openai-codex concurrency 3; this only keeps its queue full
@@ -111,8 +122,9 @@ interface Vote {
 const queriesFile = assertPrivate(`${ARM}/queries.jsonl`);
 const queriesSha = sha256(readFileSync(queriesFile));
 
-async function annotate(q: D1Query, order: number): Promise<Vote> {
-	const messages: { role: "system" | "user" | "assistant"; content: string }[] = [{ role: "system", content: SYSTEM }];
+/** The exact request body harness/llm.ts sends and the namespace it hashes, for one question, order and model. */
+function request(q: D1Query, order: number, model: WindowModel) {
+	const messages: ChatMessage[] = [{ role: "system", content: SYSTEM }];
 	for (const i of ORDERS[order] ?? []) {
 		const s = SHOTS[i]!;
 		messages.push({ role: "user", content: `Question date: ${s.date}\nQuestion: ${s.q}` }, { role: "assistant", content: JSON.stringify(s.a) });
@@ -122,7 +134,7 @@ async function annotate(q: D1Query, order: number): Promise<Vote> {
 		dataId: `d1-lme/queries@${queriesSha}`,
 		asOf: "",
 		promptVersion: PROMPT_VERSION,
-		model: MODEL,
+		model,
 		effort: "low",
 		slice: "all-500",
 		seed: `order-${order}`,
@@ -130,8 +142,34 @@ async function annotate(q: D1Query, order: number): Promise<Vote> {
 		replicate: 0,
 		protocolVersion: "v2",
 	};
+	return { messages, namespace };
+}
+
+async function annotate(q: D1Query, order: number): Promise<Vote> {
+	const { messages, namespace } = request(q, order, MODEL);
 	const r = await chat({ model: MODEL, effort: "low", messages, maxTokens: MAX_TOKENS, schema: SCHEMA, purpose: "window-annotation", run: "1f-windows", namespace });
 	return { order, answer: parseAnswer(r.text), raw: r.text, cacheHit: r.cacheHit, usage: r.usage };
+}
+
+/** Python json.dumps(sort_keys=True, separators=(",", ":")) with its default ensure_ascii, as the shim keys its cache. */
+function pyCanon(v: unknown): string {
+	if (Array.isArray(v)) return `[${v.map(pyCanon).join(",")}]`;
+	if (v !== null && typeof v === "object")
+		return `{${Object.keys(v)
+			.sort()
+			.map((k) => `${pyCanon(k)}:${pyCanon((v as Record<string, unknown>)[k])}`)
+			.join(",")}}`;
+	return JSON.stringify(v).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/** An answer already in the shim's cache (no call, no spend), or null. Mirrors shim.py `_chat`'s cache key. */
+export function cachedAnswer(q: D1Query, order: number, model: WindowModel): string | null {
+	const { messages, namespace } = request(q, order, model);
+	const body = { model, messages, max_completion_tokens: MAX_TOKENS, reasoning_effort: "low", response_format: { type: "json_schema", json_schema: { name: "answer", schema: SCHEMA } } };
+	const k = createHash("sha256").update(`${namespaceId(namespace)}\n0\n${pyCanon(body)}`).digest("hex");
+	const file = assertPrivate(`${P}/cache/llm/${k.slice(0, 2)}/${k}.json`);
+	if (!existsSync(file)) return null;
+	return (JSON.parse(readFileSync(file, "utf8")) as { response: { choices: { message: { content: string } }[] } }).response.choices[0]!.message.content;
 }
 
 const key = (a: Answer) => JSON.stringify([a.window, a.start, a.end]);
@@ -174,6 +212,19 @@ async function main() {
 	const splits = JSON.parse(readFileSync(assertPrivate(`${ARM}/splits.json`), "utf8")) as { dev: string[]; test: string[] };
 	const splitOf = new Map<string, "dev" | "test">([...splits.dev.map((t) => [t, "dev"] as const), ...splits.test.map((t) => [t, "test"] as const)]);
 	if (queries.length !== 500 || splitOf.size !== 500) throw new Error(`expected 500 queries and splits, got ${queries.length}/${splitOf.size}`);
+	if (process.argv.includes("--agreement")) {
+		if (MODEL !== LUNA) throw new Error("--agreement compares luna with cached astra answers: pass --model " + LUNA);
+		const pairs = queries.flatMap((q) => ORDERS.map((_, order) => ({ q, order, astra: cachedAnswer(q, order, ASTRA) }))).filter((x) => x.astra !== null);
+		const rows = await pool(pairs, PARALLEL, async ({ q, order, astra }) => {
+			const luna = await annotate(q, order);
+			const a = parseAnswer(astra!);
+			return { qtok: q.queryId, split: splitOf.get(q.queryId), order, question: q.text, now: q.now, astra: a && key(a), luna: luna.answer && key(luna.answer), agree: !!a && !!luna.answer && key(a) === key(luna.answer) };
+		});
+		const summary = { comparedAt: new Date().toISOString(), astraAnswers: rows.length, questions: new Set(rows.map((r) => r.qtok)).size, agree: rows.filter((r) => r.agree).length, rule: "full run with luna if agree >= 16 of 18 (parent, 2026-12-12)" };
+		writePrivate(`${D1}/windows.agreement.json`, `${JSON.stringify({ summary, rows }, null, 1)}\n`);
+		console.log(JSON.stringify({ summary, disagreements: rows.filter((r) => !r.agree) }, null, 1));
+		return;
+	}
 	const pilotArg = process.argv.indexOf("--pilot");
 	const pilot = pilotArg > 0 ? Number(process.argv[pilotArg + 1]) : 0;
 	const selected = pilot ? queries.filter((q) => splitOf.get(q.queryId) === "dev").slice(0, pilot) : queries;
