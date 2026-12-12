@@ -26,7 +26,8 @@ git clone https://github.com/NormalTechGuy/omp-bots ~/Projects/omp-bots && cd ~/
 
 `install.sh` is safe to rerun. It:
 
-- copies the application to `~/.local/share/omp-bots` and links `~/.local/bin/omp-bots`;
+- copies the application to `~/.local/share/omp-bots` and links `~/.local/bin/omp-bots`, and
+  installs its runtime dependencies there (with Bun, or omp's own Bun when `bun` is not on PATH);
 - writes `~/.config/omp-bots/config.json` from `config.example.json` only if you have none;
 - for every agent in the config (or only those named with `--agent <id>`, repeatable), creates the
   omp profile `~/.omp/profiles/<profile>`, installs its personality, worker roles and playbooks
@@ -41,6 +42,9 @@ git clone https://github.com/NormalTechGuy/omp-bots ~/Projects/omp-bots && cd ~/
   agent's profile uses the logins of your default profile without copying them. If an
   `omp-pm-auth-broker.service` from an earlier install is already running, it is reused;
 - links the Tern plugin when `tern` is on your PATH (skip with `--no-tern`);
+- with `--reranker`, or when an agent in the config turns on `brain.rerank`, also installs the
+  reranker's ONNX runtime (~300 MB) and downloads its model (~195 MB, checked against pinned
+  hashes) to `~/.local/share/omp-bots/models/hs-rerank-1`;
 - ends with `omp-bots doctor`.
 
 Files it replaces are backed up under `~/.local/state/omp-bots/backups/<timestamp>/`.
@@ -76,6 +80,34 @@ Other omp settings, such as the worker models, live in the profile:
 `omp --profile pm config set …` or `~/.omp/profiles/pm/agent/config.yml`. After you change `name`
 or `folder`, the next launch re-renders the identity (`omp-bots render` does it at once). Another
 agent is another entry under `agents`, with its template under `agents/<template>/`.
+
+### Search options
+
+Two search options are off until you turn them on under the agent's `brain`:
+
+```json
+"agents": { "pm": { "brain": { "temporal": true, "rerank": true } } }
+```
+
+- **`temporal`**: time-aware search. When a search, or the owner's message that automatic recall
+  answers, names a period ("last week", "yesterday", "in March", "since May 20", "between May 1
+  and May 5"), what was said or written in that period is found even when its wording differs,
+  and results closer to the period rank higher. Periods are your local days; "now", "currently"
+  or a question such as "how many days ago…" name no period. It costs well under a millisecond
+  per search and no memory.
+- **`rerank`**: a local reranker model ([hs-rerank-1](https://huggingface.co/hindsight-ai/hs-rerank-1))
+  reads the search query together with each of the top 20 results of `brain_search` and puts the most
+  relevant first. It only changes the agent's own searches, never the recall added to your
+  messages. It runs in a separate process that starts on the first search (about 2 seconds) and
+  stops after 10 minutes without one, so it uses no memory between conversations (about 0.7 GB
+  while it runs). A search waits at most 2 seconds for it (6 seconds when it has to start);
+  if it is late, missing or fails, results come in their usual order. It needs
+  `./install.sh --reranker` (or rerun `./install.sh` after turning it on). Fine tuning:
+  `"rerank": {"candidates": 20, "timeoutMs": 2000, "coldTimeoutMs": 6000, "idleMinutes": 10,
+  "threads": 4, "maxTokens": 512, "modelDir": "~/…"}`.
+
+Both take effect at the agent's next start. Set `OMP_BOTS_TRACE` (see Development) to see each
+reranked search (`rerank` lines: pairs scored, time, cold start, fallback).
 
 ## The agent's SOUL
 
@@ -188,7 +220,7 @@ Measurements: [docs/evidence.md](docs/evidence.md).
 ## Development
 
 ```sh
-bun install          # type definitions only; nothing is needed at runtime
+bun install          # type definitions, chrono-node, and the reranker's optional ONNX runtime
 bun run check        # TypeScript
 bun test tests/unit  # unit tests (no network, no omp)
 bun scripts/replay-session.ts <session.jsonl>   # prompt-cache cost of a real session: omp as is vs the context engine
@@ -199,4 +231,7 @@ Live tests against a real model run on a separate profile: `tests/live/smoke.py`
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT; see [LICENSE](LICENSE). Runtime dependencies keep their own licences: chrono-node (MIT);
+for the optional reranker, onnxruntime-node (MIT), @anush008/tokenizers (MIT) and the hs-rerank-1
+model by Hindsight AI (MIT, downloaded at install time from
+[Hugging Face](https://huggingface.co/hindsight-ai/hs-rerank-1), never part of this repository).

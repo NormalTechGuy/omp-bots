@@ -7,6 +7,8 @@
 #   ./install.sh --agent pm      set up only this agent's profile (repeatable; default: every agent in the config)
 #   ./install.sh --no-tern       skip the Tern plugin
 #   ./install.sh --no-broker     skip the loopback auth broker (then log in under each profile yourself)
+#   ./install.sh --reranker      also install the reranker for brain_search (ONNX runtime ~300 MB, model ~195 MB);
+#                                implied when an agent in the config sets "brain": {"rerank": ...}
 #   ./install.sh --dry-run       print what would be done and change nothing
 set -euo pipefail
 
@@ -23,12 +25,13 @@ LEGACY_BROKER_UNIT=omp-pm-auth-broker.service
 STAMP=$(date +%Y%m%d-%H%M%S)
 BACKUP=$STATE/backups/$STAMP
 
-with_tern=1 with_broker=1 dry=0
+with_tern=1 with_broker=1 with_reranker=0 dry=0
 only=()
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--no-tern) with_tern=0; shift ;;
 	--no-broker) with_broker=0; shift ;;
+	--reranker) with_reranker=1; shift ;;
 	--dry-run) dry=1; shift ;;
 	--agent) [ $# -ge 2 ] || { echo "--agent needs an agent id" >&2; exit 2; }; only+=("$2"); shift 2 ;;
 	*) echo "unknown option $1" >&2; exit 2 ;;
@@ -113,7 +116,7 @@ add_missing_settings() {
 
 say "application files -> $SHARE"
 act mkdir -p "$SHARE"
-act rsync -a --delete --exclude .git --exclude /tests --exclude /docs --exclude node_modules "$REPO/" "$SHARE/"
+act rsync -a --delete --exclude .git --exclude /tests --exclude /docs --exclude node_modules --exclude /models "$REPO/" "$SHARE/"
 act mkdir -p "$BIN_DIR"
 act ln -sfn "$SHARE/bin/omp-bots" "$BIN_DIR/omp-bots"
 
@@ -127,6 +130,18 @@ if [ ! -f "$CONFIG" ]; then
 	[ $dry = 1 ] && plan_config=$REPO/config.example.json
 fi
 jq -e '.agents | type == "object"' "$plan_config" >/dev/null 2>&1 || { echo "$plan_config is not valid JSON with an \"agents\" object" >&2; exit 1; }
+
+# Dependencies of the installed copy: chrono-node (time-aware search) always; the ONNX runtime and
+# tokenizer only with the reranker. Bun's own, or omp's (a Bun binary) when bun is not on PATH.
+if jq -e '[.agents[] | .brain.rerank // false | if type == "object" then true else . == true end] | any' "$plan_config" >/dev/null 2>&1; then with_reranker=1; fi
+if command -v bun >/dev/null 2>&1; then bun_cmd=(bun); else bun_cmd=(env BUN_BE_BUN=1 omp); fi
+deps=(install --cwd "$SHARE" --production --frozen-lockfile --silent)
+if [ $with_reranker = 1 ]; then say "dependencies (with the reranker's ONNX runtime)"; else say "dependencies"; deps+=(--omit optional); fi
+act "${bun_cmd[@]}" "${deps[@]}" || warn "could not install the dependencies in $SHARE; time-aware search and the reranker stay off until they are"
+if [ $with_reranker = 1 ]; then
+	say "reranker model -> $SHARE/models/hs-rerank-1"
+	act bash "$SHARE/scripts/fetch-reranker.sh" "$SHARE/models/hs-rerank-1" || warn "could not fetch the reranker model; brain_search runs without it"
+fi
 
 if [ ${#only[@]} -eq 0 ]; then mapfile -t only < <(jq -r '.agents | keys[]' "$plan_config"); fi
 for agent in "${only[@]}"; do
