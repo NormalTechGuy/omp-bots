@@ -4,7 +4,11 @@
  * cache and the rate-limit pauses. Connection settings come from the job supervisor
  * (`llm-proxy/job.py exec`): HSR_SHIM_URL and HSR_SHIM_TOKEN_FILE.
  *
- * A cap refusal or a job stop surfaces as `HsrStop`; `exitOnStop` turns it into exit code 75 (§0).
+ * Private text: set `private: true`; the shim then redacts every message with tools/redact.ts and the deny list
+ * before anything leaves the host. The job must run with `--data private` (owner consent on file); a private job
+ * refuses calls without the flag and a public job refuses calls with it.
+ *
+ * A cap refusal, a job stop or a redaction failure surfaces as `HsrStop`; `exitOnStop` turns it into exit code 75 (§0).
  * The shim already pauses and retries rate-limited calls with the same model, so this client never retries
  * and never changes model or provider.
  */
@@ -51,6 +55,8 @@ export interface ChatRequest {
 	purpose: string;
 	run: string;
 	namespace: NamespaceParts;
+	/** The messages hold private text (PM, worker, GitLab): sends the redaction flag (Delta 2 item 5). */
+	private?: boolean;
 	/** C10 repeats only: replicate n ≥ 1 is cached separately from the original answer. */
 	replicate?: number;
 }
@@ -62,7 +68,7 @@ export interface ChatResult {
 	ms: number;
 }
 
-/** The job must stop: a cap was reached or the shim stopped after repeated rate limits. */
+/** The job must stop: a cap was reached, the shim stopped after repeated rate limits, or redaction failed. */
 export class HsrStop extends Error {
 	override name = "HsrStop";
 }
@@ -101,6 +107,7 @@ export async function chat(req: ChatRequest): Promise<ChatResult> {
 		"X-HSR-Namespace": namespaceId(req.namespace),
 	};
 	if (req.replicate) headers["X-HSR-Nocache"] = String(req.replicate);
+	if (req.private) headers["X-HSR-Redact"] = "1";
 	const t0 = performance.now();
 	// No client timeout: the shim holds requests through 15-minute rate-limit pauses (Bun's default would cut them at 300 s);
 	// the shim bounds each upstream attempt itself (--upstream-timeout).
@@ -115,7 +122,8 @@ export async function chat(req: ChatRequest): Promise<ChatResult> {
 		usage?: ChatResult["usage"];
 		error?: { type?: string; message?: string };
 	};
-	if (res.status === 402 || out.error?.type === "hsr_stopped" || out.error?.type === "hsr_cap_exceeded") {
+	const stopTypes = ["hsr_stopped", "hsr_cap_exceeded", "hsr_redaction_failed"];
+	if (res.status === 402 || stopTypes.includes(out.error?.type ?? "")) {
 		throw new HsrStop(out.error?.message ?? `shim stopped (HTTP ${res.status})`);
 	}
 	if (res.status !== 200) throw new LlmError(out.error?.message ?? `HTTP ${res.status}`, res.status);

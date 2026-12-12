@@ -2,15 +2,17 @@
 
   job.py install-slice
       copy hsr.slice (MemoryMax=10G, CPUQuota=800%) to ~/.config/systemd/user and start it.
-  job.py run --name NAME --batch B [--heavy] [--projected-tokens N] [--sample] [--listen PORT[=purpose] ...] -- CMD ...
+  job.py run --name NAME --batch B --class heavy|light --projected-tokens N --data private|public
+             [--sample] [--listen PORT[=purpose][+redact] ...] -- CMD ...
       start the job as systemd user unit `hsr-NAME` in hsr.slice (Nice=10, UMask=0077, not --collect) running
       `job.py exec`; returns after the unit started (add --wait to follow it to the end and return its exit code).
   job.py exec ...  (inside the unit; same options) supervises one stage:
-      1. refuses to start (exit 75) when /home has < 40 GB free, or when --projected-tokens > 1M outside
-         22:00-06:00 local time unless --allow-daytime (only with the owner's permission); such a job is stopped
-         at 07:00 (exit 75, resume next night);
-      2. --heavy takes P/ledger/heavy.lock (flock; one heavy model job globally; busy → exit 75, or wait with
-         --wait-lock);
+      1. every job declares its class, its projected tokens (also the job's hard cap in the ledger) and its data
+         class; a light job may project at most 500,000 tokens; refuses to start (exit 75) when /home has < 40 GB
+         free, or when the projection is > 1M outside 22:00-06:00 local time unless --allow-daytime (only with the
+         owner's permission); such a job is stopped at 07:00 (exit 75, resume next night);
+      2. --class heavy takes P/ledger/heavy.lock (flock; one heavy model job globally; busy → exit 75, or wait with
+         --wait-lock); after the lock is held, space and the night window are checked again;
       3. writes a fresh bearer token to P/ledger/tokens/NAME (0600), starts shim.py as a child (same unit, so the
          same cgroup) with --exit-on-stop, waits for /healthz;
       4. runs CMD with HSR_SHIM_URL (first listener), HSR_SHIM_URLS (all, purpose=url), HSR_SHIM_TOKEN_FILE, HSR_JOB,
@@ -18,23 +20,31 @@
       5. stops CMD (SIGTERM, SIGKILL after 30 s) when the shim hits a hard stop (cap / repeated rate limits),
          at the night stop time, or when disk falls under 40 GB; exit 75 in those cases;
       6. teardown order: final sample, sampler stop, shim stop; writes P/ledger/reports/NAME-<ts>-<tag>.txt|json.
-  job.py shim-unit --name NAME --batch B [--listen ...] [--idle-exit 900]
+  job.py shim-unit --name NAME --batch B --projected-tokens N --data private|public [--listen ...] [--idle-exit 900]
       long-lived shim as unit `hsr-shim-NAME` in hsr.slice that exits after --idle-exit idle seconds (default 15 min).
 """
-import argparse, datetime as dt, fcntl, json, os, secrets, shutil, signal, subprocess, sys, time, urllib.request
+import argparse, datetime as dt, fcntl, json, os, secrets, shutil, signal, socket, subprocess, sys, time, urllib.request
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+sys.dont_write_bytecode = sys.dont_write_bytecode or not sys.pycache_prefix  # no bytecode beside the public checkout
 sys.path.insert(0, HERE)
 import ledger as L  # noqa: E402
 
 EXIT_STOP = 75
 MIN_FREE_BYTES = 40 * 10**9
 NIGHT_TOKENS = 1_000_000
+LIGHT_MAX_TOKENS = 500_000
 SAMPLER = os.path.join(HERE, '..', 'harness', 'sample.ts')
 
 
 def log(*a):
     print(time.strftime('%Y-%m-%dT%H:%M:%S'), 'HSR JOB', *a, file=sys.stderr, flush=True)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
 
 
 def free_bytes(path='/home'):
@@ -54,12 +64,13 @@ def schedule(now, projected, allow_daytime):
 def common(ap):
     ap.add_argument('--name', required=True)
     ap.add_argument('--batch', required=True)
-    ap.add_argument('--listen', action='append', default=None, help='PORT[=default purpose]; default 18889')
+    ap.add_argument('--listen', action='append', default=None, help='PORT[=default purpose][+redact]; default: a free port (two jobs never share one)')
     ap.add_argument('--run', default='')
     ap.add_argument('--namespace', default='')
-    ap.add_argument('--projected-tokens', type=int, default=0)
+    ap.add_argument('--class', dest='job_class', required=True, choices=('heavy', 'light'))
+    ap.add_argument('--projected-tokens', type=int, required=True, help="the job's token projection; also its hard cap")
+    ap.add_argument('--data', required=True, choices=('private', 'public'))
     ap.add_argument('--allow-daytime', action='store_true')
-    ap.add_argument('--heavy', action='store_true')
     ap.add_argument('--wait-lock', action='store_true')
     ap.add_argument('--sample', action='store_true', help='run the resource sampler over hsr.slice during the job')
     ap.add_argument('--sample-dirs', default='', help='comma-separated run dirs whose disk usage the sampler records')
@@ -72,12 +83,12 @@ def common(ap):
 
 
 def passthrough(a):
-    out = ['--name', a.name, '--batch', a.batch, '--run', a.run, '--namespace', a.namespace,
-           '--projected-tokens', str(a.projected_tokens), '--pause-seconds', str(a.pause_seconds),
+    out = ['--name', a.name, '--batch', a.batch, '--run', a.run, '--namespace', a.namespace, '--class', a.job_class,
+           '--data', a.data, '--projected-tokens', str(a.projected_tokens), '--pause-seconds', str(a.pause_seconds),
            '--gateway-cmd', a.gateway_cmd, '--min-free-gb', str(a.min_free_gb), '--slice', a.slice, '--sample-dirs', a.sample_dirs]
-    for l in a.listen or ['18889']:
+    for l in a.listen or []:
         out += ['--listen', l]
-    for flag in ('allow_daytime', 'heavy', 'wait_lock', 'sample'):
+    for flag in ('allow_daytime', 'wait_lock', 'sample'):
         if getattr(a, flag):
             out.append('--' + flag.replace('_', '-'))
     if a.ledger:
@@ -85,15 +96,30 @@ def passthrough(a):
     return out
 
 
+def pycache_dir():
+    return L.private_dir(os.path.join(L.private_root(), 'cache', 'pycache'))
+
+
 def unit_env():
-    env = ['--setenv=HSR_PRIVATE_ROOT=' + L.private_root(), '--setenv=PATH=' + os.environ.get('PATH', '/usr/bin:/bin')]
-    return env
+    return ['--setenv=HSR_PRIVATE_ROOT=' + L.private_root(), '--setenv=PATH=' + os.environ.get('PATH', '/usr/bin:/bin'),
+            '--setenv=PYTHONPYCACHEPREFIX=' + pycache_dir()]
+
+
+def check_projection(a):
+    if a.projected_tokens <= 0:
+        return 'projected tokens must be > 0'
+    if a.job_class == 'light' and a.projected_tokens > LIGHT_MAX_TOKENS:
+        return f'a light job may project at most {LIGHT_MAX_TOKENS:,} tokens; use --class heavy'
+    return None
 
 
 def cmd_run(a):
     cmd = a.cmd[1:] if a.cmd[:1] == ['--'] else a.cmd
     if not cmd:
         raise SystemExit('missing command after --')
+    bad = check_projection(a)
+    if bad:
+        raise SystemExit(bad)
     jobdir = L.private_dir(os.path.join(L.private_root(), 'jobs', a.name))
     logf = os.path.join(jobdir, 'job.log')
     unit = f'hsr-{a.name}'
@@ -116,15 +142,18 @@ def cmd_shim_unit(a):
     argv = ['systemd-run', '--user', f'--slice={a.slice}', f'--unit=hsr-shim-{a.name}', '-p', 'UMask=0077', '-p', 'Nice=10',
             '-p', f'StandardOutput=append:{logf}', '-p', f'StandardError=append:{logf}', *unit_env(),
             sys.executable, os.path.join(HERE, 'shim.py'), '--job', a.name, '--batch', a.batch, '--run', a.run,
+            '--data', a.data, '--job-cap', str(a.projected_tokens),
             '--token-file', token_file, '--idle-exit', str(a.idle_exit), '--pause-seconds', str(a.pause_seconds),
             '--gateway-cmd', a.gateway_cmd, '--exit-on-stop']
-    for l in a.listen or ['18889']:
+    listen = a.listen or [str(free_port())]
+    for l in listen:
         argv += ['--listen', l]
     if a.ledger:
         argv += ['--ledger', a.ledger]
     rc = subprocess.call(argv)
     print(json.dumps({'unit': f'hsr-shim-{a.name}', 'token_file': token_file, 'log': logf,
-                      'urls': {l.partition('=')[2] or 'default': f'http://127.0.0.1:{l.partition("=")[0]}/v1' for l in a.listen or ['18889']}}))
+                      'urls': {l.partition('=')[2].partition('+')[0] or 'default': f'http://127.0.0.1:{l.partition("=")[0]}/v1'
+                               for l in listen}}))
     return rc
 
 
@@ -168,7 +197,7 @@ def cmd_exec(a):
     cmd = a.cmd[1:] if a.cmd[:1] == ['--'] else a.cmd
     root = L.private_root()
     led = L.Ledger(a.ledger)
-    listen = a.listen or ['18889']
+    listen = a.listen or [str(free_port())]
 
     def finish(code, tag, why):
         led.event(a.name, 'job_end', f'exit {code}: {why}')
@@ -176,40 +205,58 @@ def cmd_exec(a):
         log(f'exit {code} ({why}); ledger report {path}')
         return code
 
-    if free_bytes() < a.min_free_gb * 1e9:
-        return finish(EXIT_STOP, 'refused', f'/home free {free_bytes() / 1e9:.1f} GB < {a.min_free_gb} GB')
-    ok, stop_at, why = schedule(dt.datetime.now().astimezone(), a.projected_tokens, a.allow_daytime)
-    if not ok:
-        return finish(EXIT_STOP, 'refused', why)
+    def gate():
+        """§0 space and night rules now: (stop_at, why, refusal or None)."""
+        if free_bytes() < a.min_free_gb * 1e9:
+            return None, '', f'/home free {free_bytes() / 1e9:.1f} GB < {a.min_free_gb} GB'
+        ok, stop_at, why = schedule(dt.datetime.now().astimezone(), a.projected_tokens, a.allow_daytime)
+        return stop_at, why, None if ok else why
+
+    bad = check_projection(a)
+    if bad:
+        return finish(EXIT_STOP, 'refused', bad)
+    stop_at, why, refusal = gate()
+    if refusal:
+        return finish(EXIT_STOP, 'refused', refusal)
     lock_fd = None
-    if a.heavy:
+    if a.job_class == 'heavy':
         lock_path = os.path.join(L.private_dir(os.path.join(root, 'ledger')), 'heavy.lock')
         lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        os.fchmod(lock_fd, 0o600)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | (0 if a.wait_lock else fcntl.LOCK_NB))
         except BlockingIOError:
             return finish(EXIT_STOP, 'refused', 'another heavy model job holds ledger/heavy.lock')
+        # the wait may have taken hours: space and the night window are checked again with the lock held
+        stop_at, why, refusal = gate()
+        if refusal:
+            os.close(lock_fd)
+            return finish(EXIT_STOP, 'refused', f'after the heavy-lock wait: {refusal}')
         os.ftruncate(lock_fd, 0)
         os.write(lock_fd, f'{a.name} pid {os.getpid()} since {time.strftime("%Y-%m-%dT%H:%M:%S")}\n'.encode())
-    led.event(a.name, 'job_start', f'batch {a.batch}; {why}; stop_at {stop_at}; heavy {a.heavy}; cmd {cmd[:1]}')
+    led.event(a.name, 'job_start', f'batch {a.batch}; class {a.job_class}; data {a.data}; projected {a.projected_tokens:,}; '
+                                   f'{why}; stop_at {stop_at}; cmd {cmd[:1]}')
 
     token_file = write_token(os.path.join(L.private_dir(os.path.join(root, 'ledger', 'tokens')), a.name))
     shim_argv = [sys.executable, os.path.join(HERE, 'shim.py'), '--job', a.name, '--batch', a.batch, '--run', a.run,
+                 '--data', a.data, '--job-cap', str(a.projected_tokens),
                  '--namespace', a.namespace, '--token-file', token_file, '--pause-seconds', str(a.pause_seconds),
                  '--gateway-cmd', a.gateway_cmd, '--exit-on-stop']
     for l in listen:
         shim_argv += ['--listen', l]
     if a.ledger:
         shim_argv += ['--ledger', a.ledger]
-    shim = subprocess.Popen(shim_argv)
+    pyenv = dict(os.environ, PYTHONPYCACHEPREFIX=pycache_dir())
+    shim = subprocess.Popen(shim_argv, env=pyenv)
     first_url = f'http://127.0.0.1:{listen[0].partition("=")[0]}'
     if not wait_healthy(first_url, shim):
         terminate(shim, 5)
-        return finish(EXIT_STOP, 'failed', 'shim did not become healthy')
+        return finish(EXIT_STOP, 'failed', f'shim did not become healthy (exit {shim.returncode}; see the log above)')
 
-    env = dict(os.environ, HSR_SHIM_URL=first_url + '/v1', HSR_SHIM_TOKEN_FILE=token_file, HSR_JOB=a.name, HSR_BATCH=a.batch,
-               HSR_PRIVATE_ROOT=root,
-               HSR_SHIM_URLS=json.dumps({l.partition('=')[2] or 'default': f'http://127.0.0.1:{l.partition("=")[0]}/v1' for l in listen}))
+    env = dict(pyenv, HSR_SHIM_URL=first_url + '/v1', HSR_SHIM_TOKEN_FILE=token_file, HSR_JOB=a.name, HSR_BATCH=a.batch,
+               HSR_PRIVATE_ROOT=root, HSR_DATA=a.data,
+               HSR_SHIM_URLS=json.dumps({l.partition('=')[2].partition('+')[0] or 'default': f'http://127.0.0.1:{l.partition("=")[0]}/v1'
+                                         for l in listen}))
     sampler = None
     if a.sample:
         sample_out = os.path.join(L.private_dir(os.path.join(root, 'jobs', a.name)), f'resources-{time.strftime("%Y%m%dT%H%M%S")}.jsonl')
@@ -264,6 +311,7 @@ def main(argv=None):
     p = sp.add_parser('shim-unit')
     p.add_argument('--name', required=True); p.add_argument('--batch', required=True); p.add_argument('--run', default='')
     p.add_argument('--listen', action='append'); p.add_argument('--idle-exit', type=float, default=900.0)
+    p.add_argument('--projected-tokens', type=int, required=True); p.add_argument('--data', required=True, choices=('private', 'public'))
     p.add_argument('--pause-seconds', type=float, default=900.0); p.add_argument('--gateway-cmd', default='omp auth-gateway stdio')
     p.add_argument('--ledger', default=None); p.add_argument('--slice', default='hsr.slice')
     a = ap.parse_args(argv)

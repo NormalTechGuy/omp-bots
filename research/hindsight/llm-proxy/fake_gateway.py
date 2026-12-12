@@ -1,8 +1,8 @@
 """Stand-in for `omp auth-gateway stdio` in the shim tests (same JSON-lines protocol, no network, no model).
 
-Env FAKE_GW_DIR: directory with an optional `plan.json` (list of {"status": int, "delay": s, "message": str}, consumed
-one per chat call in order; after the list runs out every call answers 200) and where `calls.jsonl` records each call
-with the concurrency it saw. Like the real gateway, it answers 400 when the body still carries response_format.
+Env FAKE_GW_DIR: directory with an optional `plan.json` (list of {"status": int, "delay": s, "message": str,
+"nousage": bool}, consumed one per chat call in order; after the list runs out every call answers 200 with usage) and
+where `calls.jsonl` records each call with the concurrency it saw, its output-limit fields and every message text. Like the real gateway, it answers 400 when the body still carries response_format.
 """
 import json, os, sys, threading, time
 
@@ -33,7 +33,9 @@ def handle(req):
     if 'response_format' in body:
         status, step = 400, {'message': 'response_format (structured output) is not supported'}
     log.write(json.dumps({'t': time.time(), 'model': body.get('model'), 'inflight': seen, 'status': status,
-                          'effort': body.get('reasoning_effort'), 'system': (body.get('messages') or [{}])[0].get('content', '')[:200]}) + '\n')
+                          'effort': body.get('reasoning_effort'), 'system': (body.get('messages') or [{}])[0].get('content', '')[:200],
+                          'max_tokens': body.get('max_tokens'), 'max_completion_tokens': body.get('max_completion_tokens'),
+                          'texts': [m.get('content') for m in body.get('messages') or []]}) + '\n')
     with lock:
         state['inflight'] -= 1
     if status != 200:
@@ -42,9 +44,11 @@ def handle(req):
     chars = sum(len(m.get('content') or '') for m in body.get('messages') or [])
     usage = {'prompt_tokens': chars // 4 + 1, 'completion_tokens': 7, 'total_tokens': chars // 4 + 8,
              'prompt_tokens_details': {'cached_tokens': 0}}
-    emit({'id': req['id'], 'status': 200, 'body': {
-        'id': 'fake', 'object': 'chat.completion', 'created': int(time.time()), 'model': body.get('model'),
-        'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'OK'}, 'finish_reason': 'stop'}], 'usage': usage}})
+    resp = {'id': 'fake', 'object': 'chat.completion', 'created': int(time.time()), 'model': body.get('model'),
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'OK'}, 'finish_reason': 'stop'}], 'usage': usage}
+    if step.get('nousage'):
+        del resp['usage']
+    emit({'id': req['id'], 'status': 200, 'body': resp})
 
 
 emit({'ready': True})
