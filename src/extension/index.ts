@@ -256,8 +256,12 @@ export default function ompBots(pi: ExtensionAPI) {
 			return;
 		}
 		syncPointer(ctx);
-		const label = [r.id.agent.name, r.id.projectId].filter(Boolean).join(" · ");
-		if (!pi.getSessionName()) pi.setSessionName(label);
+		// Named as Tern shows the agent (its label), so an agent and its trial successor differ.
+		// A conversation copied from another agent arrives with that agent's name; replace it.
+		const label = [r.id.agent.tern?.label ?? r.id.agent.name, r.id.projectId].filter(Boolean).join(" · ");
+		const copied = [r.id.agent.name, r.id.projectId].filter(Boolean).join(" · ");
+		const current = pi.getSessionName();
+		if (!current || (current === copied && current !== label)) pi.setSessionName(label);
 	}
 
 	pi.on("session_start", async (_e, ctx) => onSession(ctx));
