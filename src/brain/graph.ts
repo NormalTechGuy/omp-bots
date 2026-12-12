@@ -1,8 +1,12 @@
 /**
+ * M4 graph relations (design v2 §2 M4), research experiment `graph`.
+ */
+
+/**
  * Deterministic entity keys of a text (design v2 §2 M4 G-ent, §3.3 step 6).
  * The authority resolver's conflict check pairs an inferred item with an
- * owner memory when they share a key; package 2c's graph arm may reuse it
- * (it adds the per-scope document-frequency cut and the fan-out cap).
+ * owner memory when they share a key; the graph arm's G-ent adds the
+ * per-scope document-frequency cut and the fan-out cap.
  *
  * Keys, lowercased and deduplicated in text order:
  *   - GitLab refs: `#12`, `!34`, `group/project#12`, `group/project!34`;

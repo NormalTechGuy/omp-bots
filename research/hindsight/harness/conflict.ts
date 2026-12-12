@@ -1,7 +1,7 @@
 /**
  * Fixed conflict check (design v2 §3.3 step 6): an inferred item (fact,
  * observation, memory with basis observed) and a current owner memory in the
- * query's scope form a pair when they share an entity key (`entities.ts`) or
+ * query's scope form a pair when they share an entity key (`src/brain/graph.ts`) or
  * their document vectors have cosine ≥ `minCosine` (0.6); each pair is judged
  * contradictory or not once by `judge` and the verdict is cached on disk.
  *
@@ -23,7 +23,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendPrivate, assertPrivate, ensurePrivateDir } from "../tools/paths";
-import { entityKeys } from "./entities";
+import { entityKeys } from "../../../src/brain/graph";
 import { chat, type NamespaceParts } from "./llm";
 import { DocVectors, dot, isOwnerMemory } from "./overlay";
 import type { HistoryItem, Timeline } from "./types";

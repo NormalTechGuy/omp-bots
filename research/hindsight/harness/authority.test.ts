@@ -29,7 +29,7 @@ import { runFixtureCase } from "./sauth";
 import { ProductionArm } from "./arm-a";
 import { resolve } from "./authority";
 import { ConflictCheck, guardPrompt, parseGuard } from "./conflict";
-import { entityKeys } from "./entities";
+import { entityKeys } from "../../../src/brain/graph";
 import { DocVectors, dot, OwnerOverlayLookup } from "./overlay";
 import { Replay, TimelineIndex } from "./replay";
 import { answerQuery } from "./run";

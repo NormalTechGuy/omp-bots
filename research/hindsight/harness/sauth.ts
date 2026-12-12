@@ -25,7 +25,7 @@ import { ensurePrivateDir, privatePath, writePrivate } from "../tools/paths";
 import { getArm } from "./arm";
 import { ProductionArm } from "./arm-a";
 import { ConflictCheck, type ContradictionJudge, GUARD_PROMPT_VERSION, llmJudge } from "./conflict";
-import { entityKeys } from "./entities";
+import { entityKeys } from "../../../src/brain/graph";
 import { DEFAULT_OVERLAY, DocVectors, dot, OwnerOverlayLookup } from "./overlay";
 import { Replay, TimelineIndex } from "./replay";
 import { answerQuery } from "./run";
