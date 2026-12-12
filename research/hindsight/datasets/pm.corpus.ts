@@ -26,7 +26,7 @@ import { Library } from "../../../src/library/notes";
 import { type HistoryItem, itemVersion, type Removal } from "../harness/types";
 import { assertPrivate, ensurePrivateDir, privateRoot, writePrivate } from "../tools/paths";
 import { loadSources } from "./pm.freeze";
-import { type Commit, firstParent, firstSeen, globKeep, materialize } from "./pm.git";
+import { type Commit, firstParent, firstSeen, globKeep, materialize, treeBlobs } from "./pm.git";
 
 export const AGENT_FOLDER = "PM";
 /** Library notes production keeps out of the index (ContextService #unindexed). */
@@ -400,7 +400,10 @@ function versionedItems(
 						}
 					: undefined;
 			const base = { title: d.title, text: d.text, kind, project: d.project ?? "", ...(memory ? { memory } : {}) };
-			const blockId = `v:${sha(`${d.source}:${d.path}@${blob}`).slice(0, 16)}`;
+			// One block per version: path, blob and the commit it first appears in (blob alone is not enough
+			// when a lookup misses; `treeBlobs` reads -z output so quoted path names resolve).
+			if (!blob) throw new Error(`no blob for ${d.source}:${d.path} at ${c.sha}`);
+			const blockId = `v:${sha(`${d.source}:${d.path}@${blob}@${c.sha}`).slice(0, 16)}`;
 			items.push({
 				id: d.id,
 				project: base.project,
@@ -452,8 +455,7 @@ export function buildLibrary(repo: string, work: string): VersionedResult {
 		materialize(repo, c.sha, dir, libraryKeep, seen);
 		const lib = new Library({ root: dir, stateDir: path.join(work, "library-state") });
 		const rels = [...lib.list(AGENT_FOLDER, { recursive: true, ext: ".md" }), ...lib.list("_shared", { recursive: true, ext: ".md" })].filter(r => !UNINDEXED.has(r));
-		const blobs = Bun.spawnSync(["git", "--git-dir", repo, "ls-tree", "-r", c.sha], { stdout: "pipe" }).stdout.toString();
-		const blobOf = new Map(blobs.split("\n").filter(Boolean).map(l => [l.slice(l.indexOf("\t") + 1), l.split(" ")[2]?.split("\t")[0] ?? ""]));
+		const blobOf = treeBlobs(repo, c.sha);
 		return rels.flatMap(rel => {
 			const note = lib.read(rel);
 			if (!note) return [];
@@ -471,8 +473,7 @@ export function buildDocs(project: string, repo: string, ref: string, globs: str
 	const units = (c: Commit) => {
 		const dir = path.join(work, `docs-${project}`);
 		const rels = materialize(repo, c.sha, dir, keep, seen);
-		const blobs = Bun.spawnSync(["git", "--git-dir", repo, "ls-tree", "-r", c.sha], { stdout: "pipe" }).stdout.toString();
-		const blobOf = new Map(blobs.split("\n").filter(Boolean).map(l => [l.slice(l.indexOf("\t") + 1), l.split(" ")[2]?.split("\t")[0] ?? ""]));
+		const blobOf = treeBlobs(repo, c.sha);
 		return rels.flatMap(rel => docUnits(project, dir, rel).map(draft => ({ draft, blob: blobOf.get(rel) ?? "" })));
 	};
 	return versionedItems(commits, units, () => "doc", "deleted");
