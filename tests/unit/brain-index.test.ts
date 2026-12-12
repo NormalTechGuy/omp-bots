@@ -314,6 +314,77 @@ describe("BrainIndex links, memory states and projects", () => {
 	});
 });
 
+describe("BrainIndex automatic recall (auto)", () => {
+	const unit = (id: string, kind: string, text: string, extra: Partial<UnitDraft> = {}): UnitDraft => ({
+		id,
+		source: "session",
+		path: `/${id.slice(2, id.indexOf("/"))}.jsonl`,
+		kind,
+		title: kind,
+		text,
+		embed: false,
+		...extra,
+	});
+	/** Messages whose words (work, item, ready, get, going) occur almost everywhere. */
+	const filler = (n: number): UnitDraft[] =>
+		Array.from({ length: n }, (_, i) => unit(`s:f/e${String(i).padStart(2, "0")}`, i % 2 ? "agent" : "owner", `work item ${i} is ready, get going`));
+
+	test("a weak keyword match recalls nothing; a strong one is recalled; without auto both are found", async () => {
+		const { index } = newIndex();
+		await index.upsert([
+			...filler(20),
+			unit("s:k/e1", "owner", "Rotate the kestrel webhook token on the zephyr runner"),
+			unit("s:k/e2", "agent", "Friday lunch plans: pizza at the usual place"),
+		]);
+		// Acknowledgement: its words are in nearly every unit.
+		const chat = "great! so are you ready to get to work?";
+		expect((await index.search({ text: chat })).length).toBeGreaterThan(0);
+		expect(await index.search({ text: chat, auto: true })).toEqual([]);
+		// No unit holds most of the query: kestrel is a quarter of it, lunch/plans/friday three quarters.
+		const partial = "kestrel lunch plans friday";
+		expect(ids(await index.search({ text: partial })).sort()).toEqual(["s:k/e1", "s:k/e2"]);
+		expect(await index.search({ text: partial, auto: true })).toEqual([]);
+		expect(ids(await index.search({ text: "when do we rotate the kestrel webhook token?", auto: true }))).toEqual(["s:k/e1"]);
+	});
+
+	test("at equal match the owner, the agent and memories outrank docs and tool output; in-view messages stay out", async () => {
+		const { index } = newIndex();
+		const text = "Rotate the kestrel webhook token on the zephyr runner";
+		await index.upsert([
+			...filler(24),
+			unit("s:a/t1", "tool", text),
+			unit("s:b/o1", "owner", text),
+			unit("s:c/a1", "agent", text),
+			note("m1", text, { kind: "memory", state: "active" }),
+			{ id: "d:acme/docs/runbook.md", source: "doc", path: "docs/runbook.md", kind: "doc", project: "acme", title: "runbook", text, embed: false },
+		]);
+		const q = { text: "kestrel webhook token rotation on zephyr", limit: 5 };
+		// Plain search: equal keyword ranks, ties by id, so the tool output comes before the owner and the agent.
+		const plain = ids(await index.search(q));
+		expect(plain.indexOf("s:a/t1")).toBeLessThan(plain.indexOf("s:b/o1"));
+		const auto = ids(await index.search({ ...q, auto: true }));
+		expect(auto).toEqual(["l:m1.md", "s:b/o1", "s:c/a1", "d:acme/docs/runbook.md", "s:a/t1"]);
+		expect(ids(await index.search({ ...q, auto: true, excludeSessionId: "b" }))).not.toContain("s:b/o1");
+	});
+
+	test("a weak vector match is dropped and links are not followed", async () => {
+		const emb = new ConceptEmbedder();
+		const { index } = newIndex(emb);
+		await index.upsert([
+			note("all", "Review the deploy of the cluster at lunch", { links: [["source", "session:s/e1"]] }),
+			note("audit", "Audit notes"),
+			{ id: "s:s/e1", source: "session", path: "/s.jsonl", kind: "owner", title: "Owner", text: "Pizza", embed: false },
+		]);
+		await index.embedded();
+		// Cosine 1 for "all"; 0.5 for "audit" (one of four concepts), above the plain floor only.
+		const q = { text: "review deploy cluster lunch" };
+		expect(ids(await index.search(q)).sort()).toEqual(["l:all.md", "l:audit.md", "s:s/e1"]);
+		const auto = await index.search({ ...q, auto: true });
+		expect(ids(auto)).toEqual(["l:all.md"]);
+		expect(auto[0]?.via).toEqual(["keyword", "vector"]);
+	});
+});
+
 describe("BrainIndex storage", () => {
 	test("replacePath removes units that are no longer in the source", async () => {
 		const { index } = newIndex();

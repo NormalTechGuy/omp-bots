@@ -481,6 +481,7 @@ export default function ompBots(pi: ExtensionAPI) {
 					limit: 8,
 					excludeSessionId: r.sessionId,
 					excludeSessionSince: inViewSince(branchOf(ctx)),
+					auto: true,
 				},
 				r.id.brain.recallBytes,
 			);

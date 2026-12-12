@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { BrainIndex } from "../../src/brain/index";
 import { ContextService, excerpt, formatBundle } from "../../src/brain/service";
 import type { BundleItem, Embedder } from "../../src/core/types";
-import { agentText, ConceptEmbedder, DirLibrary, removeTempDirs, sessionText, tempDir, userText, writeSession } from "./brain-fixtures";
+import { agentText, ConceptEmbedder, DirLibrary, removeTempDirs, sessionText, tempDir, toolText, userText, writeSession } from "./brain-fixtures";
 
 const SID = "01a23d26-958e-723b-9061-0ecfba6c0372";
 const open: BrainIndex[] = [];
@@ -211,6 +211,25 @@ describe("search with fresh re-read", () => {
 		await index.embedded();
 		const items = await service.search({ text: "who should check Claude's work" });
 		expect(items.map(i => [i.ref, i.via])).toEqual([["l:PM/Memory/review.md", ["vector"]]]);
+	});
+
+	test("automatic recall: an acknowledgement recalls nothing; a question recalls the conversation before tool output", async () => {
+		const { sessions, repo, service } = setup();
+		const filler = Array.from({ length: 20 }, (_, i) => userText(`f${i}`, `work item ${i} is ready, get going`));
+		writeSession(sessions, SID, repo, [
+			...filler,
+			userText("u1", "Rotate the kestrel webhook token on the zephyr runner"),
+			toolText("t1", "bash", "rotated kestrel webhook token for zephyr runner: ok"),
+			agentText("a1", "Rotated the kestrel webhook token on the zephyr runner."),
+		]);
+		await service.reconcile();
+		const chat = "great! are you ready to get to work?";
+		expect((await service.search({ text: chat })).length).toBeGreaterThan(0);
+		const none = await service.search({ text: chat, auto: true }, 2400);
+		expect(none).toEqual([]);
+		expect(formatBundle(none, 2400)).toBe("");
+		const items = await service.search({ text: "did we rotate the kestrel webhook token on zephyr?", auto: true }, 2400);
+		expect(items.map(i => i.ref)).toEqual([`s:${SID}/a1`, `s:${SID}/u1`, `s:${SID}/t1`]);
 	});
 });
 

@@ -378,6 +378,15 @@ export interface SearchQuery {
 	 */
 	excludeSessionId?: string;
 	excludeSessionSince?: string;
+	/**
+	 * Automatic recall (the context injected before each owner message, not an
+	 * explicit search): only units whose match is strong on its own count (vector
+	 * similarity, or most of the query's informative terms), so the result may be
+	 * empty; owner messages, the agent's replies and library notes and memories
+	 * rank above project docs and raw tool output at comparable relevance; links
+	 * are not followed.
+	 */
+	auto?: boolean;
 }
 
 /** What the brain needs from the library (implemented by `Library` in src/library/notes.ts). */

@@ -44,6 +44,39 @@ const DEFAULT_QUERY_EMBED_MS = 4000;
  * 56 unrelated pairs a median of 0.37 (max 0.47).
  */
 const DEFAULT_MIN_SIMILARITY = 0.4;
+/*
+ * Automatic recall (SearchQuery.auto). Fused RRF scores are relative, so a unit is
+ * recalled only on an absolute signal: its relevance, cosine + AUTO_SHARE_WEIGHT ×
+ * keyword share (the query's idf-weighted terms the unit holds), at least
+ * AUTO_MIN_RELEVANCE; or a keyword match holding most of the query's informative
+ * weight (the path for units without a vector, or when the query vector is late).
+ * Calibrated with fast-bge-base-en-v1.5 on 76 owner messages replayed against a
+ * 4.9k-unit PM index, 2,186 candidates model-judged relevant/loose/unrelated: units at
+ * cosine 0.4–0.5 were 10% relevant, at 0.6+ 41%, at 0.7+ 65%; keyword share added
+ * precision at every cosine; project docs were rarely relevant below cosine 0.65;
+ * raw tool output was 6% relevant at any keyword share. Acknowledgements ("great!
+ * are you ready to get to work?") topped out at cosine 0.48–0.56 and recall nothing.
+ */
+/** Least relevance (cosine + share bonus − doc penalty) for automatic recall. */
+const AUTO_MIN_RELEVANCE = 0.58;
+/** Relevance bonus for a unit holding all of the query's idf-weighted terms. */
+const AUTO_SHARE_WEIGHT = 0.1;
+/** Project doc sections need this much more cosine than conversation and memory. */
+const AUTO_DOC_PENALTY = 0.05;
+/** A keyword match counts when the unit holds this share of the query's idf weight… */
+const AUTO_MIN_KEYWORD_SHARE = 0.8;
+/**
+ * …terms worth this much, a term counting ln(N/df)/ln(N) (1 when only this unit
+ * has it, near 0 when every unit does), and every identifier-like term. Rejects
+ * acknowledgements whose few words occur everywhere.
+ */
+const AUTO_MIN_KEYWORD_WEIGHT = 1.4;
+/** Rank factor by origin: conversation, memories and notes first, then summaries, docs, tool output. */
+function autoWeight(row: { source: string; kind: string }): number {
+	if (row.source === "doc") return 0.8;
+	if (row.source !== "session") return 1;
+	return row.kind === "tool" ? 0.6 : row.kind === "summary" ? 0.9 : 1;
+}
 /** After the embedder failed, missing vectors are not backfilled for this long. */
 const EMBED_RETRY_MS = 10 * 60_000;
 const SOURCES: readonly UnitSource[] = ["library", "session", "doc"];
@@ -574,6 +607,11 @@ export class BrainIndex {
 	 * active unless `includeInactive`. Copies of one message (a copied
 	 * conversation) are one result, the asking conversation's copy when it has
 	 * one. Order: score descending, then id. Default limit 12.
+	 *
+	 * With `auto` (automatic recall) a unit takes part only when its own match is
+	 * strong (see #autoRelevance); its score is that relevance times its origin's
+	 * weight (autoWeight), so the result may be empty, and links are not followed
+	 * (a superseded memory still stands in for its successor).
 	 */
 	async search(q: SearchQuery): Promise<Hit[]> {
 		if (this.#closed) return [];
@@ -587,7 +625,7 @@ export class BrainIndex {
 		if (tm) lists.push({ via: "keyword", rowids: this.#ftsList("fts_tri", tm, q, depth) });
 		const vec = await this.#vectorList(q, depth);
 		if (this.#closed) return [];
-		if (vec.length) lists.push({ via: "vector", rowids: vec });
+		if (vec.rowids.length) lists.push({ via: "vector", rowids: vec.rowids });
 
 		const fused = new Map<number, { score: number; via: Set<Via> }>();
 		for (const list of lists) {
@@ -603,18 +641,26 @@ export class BrainIndex {
 			const key = inView && messageKey(row);
 			return !key || !inView.has(key);
 		};
+		const relevance = q.auto ? this.#autoRelevance(fused.keys(), words, idents, vec.cosine) : undefined;
 		const seeds: Scored[] = [];
 		for (const [rowid, e] of fused) {
 			const row = this.#row(rowid);
-			if (row && visible(row)) seeds.push({ row, score: e.score, via: e.via });
+			if (!row || !visible(row)) continue;
+			if (!relevance) {
+				seeds.push({ row, score: e.score, via: e.via });
+				continue;
+			}
+			const r = relevance(row);
+			if (r !== undefined) seeds.push({ row, score: r * autoWeight(row), via: e.via });
 		}
 		seeds.sort(byScoreThenId);
 
 		const results = new Map<number, Scored>();
+		// Fused ranks add up; an automatic-recall relevance is a level, so a unit reached twice keeps the higher.
 		const add = (row: UnitRow, score: number, via: Iterable<Via>): void => {
 			const r = results.get(row.rowid);
 			if (r) {
-				r.score += score;
+				r.score = q.auto ? Math.max(r.score, score) : r.score + score;
 				for (const v of via) r.via.add(v);
 			} else {
 				results.set(row.rowid, { row, score, via: new Set(via) });
@@ -626,7 +672,7 @@ export class BrainIndex {
 				for (const next of this.#successors(s.row.rowid)) if (eligible(next, q) && current(next, q)) add(next, s.score, ["link"]);
 			}
 		}
-		if (q.expand !== false) {
+		if (q.expand !== false && !q.auto) {
 			const top = [...results.values()].sort(byScoreThenId).slice(0, limit);
 			for (const r of top) {
 				for (const rowid of this.#neighbors(r.row.rowid)) {
@@ -708,9 +754,14 @@ export class BrainIndex {
 			.map(r => r.rowid);
 	}
 
-	async #vectorList(q: SearchQuery, depth: number): Promise<number[]> {
+	/**
+	 * Eligible units above the similarity floor, most similar first (at most
+	 * `depth`, ties completed), and for automatic recall (`q.auto`) the cosine of
+	 * every unit above the floor.
+	 */
+	async #vectorList(q: SearchQuery, depth: number): Promise<{ rowids: number[]; cosine?: Map<number, number> }> {
 		const embedder = this.#embedder;
-		if (!embedder || !q.text.trim()) return [];
+		if (!embedder || !q.text.trim()) return { rowids: [] };
 		const { promise: timeout, resolve } = Promise.withResolvers<null>();
 		const timer = setTimeout(() => resolve(null), this.#queryEmbedMs);
 		let got: Float32Array[] | null;
@@ -720,7 +771,7 @@ export class BrainIndex {
 			clearTimeout(timer);
 		}
 		const qv = got?.[0] && normalize(got[0]);
-		if (!qv || this.#closed) return [];
+		if (!qv || this.#closed) return { rowids: [] };
 		const scored: [number, number][] = [];
 		for (const [rowid, v] of this.#vectorCache(embedder.model)) {
 			if (v.length !== qv.length) continue;
@@ -738,7 +789,61 @@ export class BrainIndex {
 			if (row && eligible(row, q)) picked.push({ rowid, id: row.id, score });
 		}
 		picked.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-		return picked.slice(0, depth).map(p => p.rowid);
+		return { rowids: picked.slice(0, depth).map(p => p.rowid), ...(q.auto ? { cosine: new Map(scored) } : {}) };
+	}
+
+	/**
+	 * Automatic recall's relevance of a fused candidate, undefined when its own
+	 * match is too weak: cosine (`cosine`, units above the similarity floor) plus
+	 * AUTO_SHARE_WEIGHT × its keyword share, less AUTO_DOC_PENALTY for docs, when
+	 * that reaches AUTO_MIN_RELEVANCE; else AUTO_MIN_RELEVANCE itself when it
+	 * holds AUTO_MIN_KEYWORD_SHARE of the query's term weight, terms worth
+	 * AUTO_MIN_KEYWORD_WEIGHT and every identifier term. A term weighs
+	 * ln((N+1)/df)/ln(N+1) over the whole index; terms no unit has are left out.
+	 * One FTS lookup per term (the postings the keyword lists already read).
+	 */
+	#autoRelevance(
+		candidates: Iterable<number>,
+		words: readonly string[],
+		idents: readonly string[],
+		cosine: ReadonlyMap<number, number> | undefined,
+	): (row: UnitRow) => number | undefined {
+		const wanted = new Set(candidates);
+		const units = this.#db.query<{ n: number }, []>("SELECT count(*) AS n FROM units").get()?.n ?? 0;
+		const lnN = Math.log(units + 1);
+		const terms = [
+			...words.map(w => ({ table: "fts_words", match: wordsMatch([w]), ident: false })),
+			...idents.map(t => ({ table: "fts_tri", match: trigramMatch([t]), ident: true })),
+		];
+		const matched = new Map<number, { weight: number; idents: number }>();
+		let total = 0;
+		let required = 0;
+		for (const t of terms) {
+			if (!t.match) continue;
+			const rows = this.#db.query<{ rowid: number }, [string]>(`SELECT rowid FROM ${t.table} WHERE ${t.table} MATCH ?`).all(t.match);
+			if (rows.length === 0) continue;
+			const weight = Math.log((units + 1) / rows.length) / lnN;
+			total += weight;
+			if (t.ident) required++;
+			for (const { rowid } of rows) {
+				if (!wanted.has(rowid)) continue;
+				const m = matched.get(rowid) ?? { weight: 0, idents: 0 };
+				m.weight += weight;
+				if (t.ident) m.idents++;
+				matched.set(rowid, m);
+			}
+		}
+		return row => {
+			const m = matched.get(row.rowid);
+			const share = m && total > 0 ? m.weight / total : 0;
+			const cos = cosine?.get(row.rowid);
+			if (cos !== undefined) {
+				const relevance = cos + AUTO_SHARE_WEIGHT * share - (row.source === "doc" ? AUTO_DOC_PENALTY : 0);
+				if (relevance >= AUTO_MIN_RELEVANCE) return relevance;
+			}
+			const strong = m !== undefined && share >= AUTO_MIN_KEYWORD_SHARE && m.weight >= AUTO_MIN_KEYWORD_WEIGHT && m.idents === required;
+			return strong ? AUTO_MIN_RELEVANCE : undefined;
+		};
 	}
 
 	/** Normalized vectors of `model`, loaded once and kept in step with this connection's writes; reloaded after another process wrote. */

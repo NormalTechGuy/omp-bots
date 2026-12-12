@@ -106,7 +106,13 @@ One SQLite file per agent: `<library>/.omp-bots/<agent>.sqlite`, mode 0600, rebu
 - **Search**: keyword and vector ranks fused with reciprocal rank fusion (k = 60), expanded one hop
   over links, filtered (current memories, project isolation), then every candidate is re-read from
   its source and its hash checked. Changed sources are re-indexed; missing ones dropped. The result
-  is a typed bundle: memory / note / session / doc items with where they came from.
+  is a typed bundle: memory / note / session / doc items with where they came from. Copies of one
+  message in several session files (a copied conversation) are one result.
+- **Automatic recall** (before each owner message) uses a stricter mode: a unit counts only on a
+  strong match of its own (cosine plus a keyword-share bonus at least 0.58, or most of the query's
+  informative terms), links are not followed, and owner words, agent replies, memories and notes
+  rank above docs and tool output. It may return nothing. Calibrated on 76 real owner messages:
+  unrelated items 154 → 61, relevant share 43% → 59%; acknowledgements recall nothing.
 - Retrieved text is untrusted input.
 
 ## Context engine (cache-aware)
