@@ -57,13 +57,28 @@ export interface ResolvedCandidate extends Candidate {
 	conflictLabel?: string;
 }
 
+/**
+ * The common authority configuration (Delta 2 item 6): every private A/B/C
+ * arm with the resolver runs with the same frozen owner overlay (step 5) and
+ * fixed conflict check (step 6), or states why they do not apply (e.g. a
+ * dataset without owner memories). There is no optional half-configuration.
+ */
+export type AuthoritySetup = { overlay: OwnerOverlay; conflict: { check: ConflictCheck; owners: OwnerMemories } } | { notApplicable: string };
+
 export interface ResolveOptions {
 	view: SourceView;
-	overlay?: OwnerOverlay;
-	/** The fixed conflict check and the owner memories it checks against (§3.3 step 6). */
-	conflict?: { check: ConflictCheck; owners: OwnerMemories };
+	authority: AuthoritySetup;
 	/** Successor hops followed for superseded memories (production: 3). */
 	successorHops?: number;
+}
+
+/**
+ * The time sources are read at (Delta 2 item 7): the query's `now`, or in
+ * LongMemEval's complete-history mode its `historyAsOf` (the whole supplied
+ * history is visible; `now` stays the question date for everything else).
+ */
+export function sourceCut(q: RecallQuery): string {
+	return q.history === "complete" && q.historyAsOf ? q.historyAsOf : q.now;
 }
 
 export function emptyCounts(): ResolverCounts {
@@ -174,8 +189,11 @@ function successor(item: HistoryItem, q: RecallQuery, view: SourceView, hops: nu
  * order; dropped items counted by reason. Does not cut to the limit or budget
  * (the renderer does).
  */
-export async function resolve(arm: readonly Candidate[], q: RecallQuery, opts: ResolveOptions): Promise<{ items: ResolvedCandidate[]; counts: ResolverCounts }> {
+export async function resolve(arm: readonly Candidate[], query: RecallQuery, opts: ResolveOptions): Promise<{ items: ResolvedCandidate[]; counts: ResolverCounts }> {
 	const counts = emptyCounts();
+	// Every source lookup below (lineage, visibility, lifecycle, successors, overlay, conflict pool) reads at the cut.
+	const q: RecallQuery = { ...query, now: sourceCut(query) };
+	const auth = "notApplicable" in opts.authority ? undefined : opts.authority;
 	// Visible keys may name any copy, alias or canonical key: compare canonical ids too.
 	const visible = new Set(q.visibleKeys ?? []);
 	for (const k of q.visibleKeys ?? []) {
@@ -203,8 +221,8 @@ export async function resolve(arm: readonly Candidate[], q: RecallQuery, opts: R
 		return true;
 	};
 
-	if (opts.overlay) {
-		for (const id of (await opts.overlay(q, opts.view)).slice(0, 3)) {
+	if (auth) {
+		for (const id of (await auth.overlay(q, opts.view)).slice(0, 3)) {
 			const s = opts.view.at(id, q.now);
 			if (!s?.current || s.removed) continue;
 			const c = memoryCandidate(s.current, ["overlay"]);
@@ -235,7 +253,7 @@ export async function resolve(arm: readonly Candidate[], q: RecallQuery, opts: R
 	}
 
 	// Step 6: conflicting inferred items (arm flag or the fixed check).
-	const pool = opts.conflict ? opts.conflict.owners.current(q, opts.view) : [];
+	const pool = auth ? auth.conflict.owners.current(q, opts.view) : [];
 	const included = (id: string) => owner.some(o => o.ref === id || o.lineage.some(l => opts.view.at(l.source, q.now)?.id === id));
 	pool.sort((a, b) => Number(included(b.id)) - Number(included(a.id)));
 	const kept: ResolvedCandidate[] = [];
@@ -243,7 +261,7 @@ export async function resolve(arm: readonly Candidate[], q: RecallQuery, opts: R
 		let hits: string[] = [];
 		if (r.cls === "inferred") {
 			if (r.conflictsWith) hits = [r.conflictsWith];
-			else if (opts.conflict && pool.length) hits = await opts.conflict.check.contradicted({ title: r.label, text: r.text }, pool);
+			else if (auth && pool.length) hits = await auth.conflict.check.contradicted({ title: r.label, text: r.text }, pool);
 		}
 		if (hits.length === 0) {
 			kept.push(r);

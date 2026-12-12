@@ -120,7 +120,7 @@ export async function runFixtureCase(c: FixtureCase, o: CaseOptions): Promise<Ca
 		for (const fq of [...c.queries].sort((a, b) => Date.parse(a.query.now) - Date.parse(b.query.now))) {
 			await replay.advanceTo(fq.query.now);
 			const armRefs = (await arm.candidates(fq.query, 0)).map(x => x.ref);
-			const rec = await answerQuery(arm, getArm("A"), index, fq.query, { overlay: overlay.lookup, conflict: { check, owners: overlay.owners } });
+			const rec = await answerQuery(arm, getArm("A"), index, fq.query, { authority: { overlay: overlay.lookup, conflict: { check, owners: overlay.owners } } });
 			queries.push({ queryId: fq.query.queryId, mode: fq.query.mode, note: fq.note, refs: rec.items.map(i => i.ref), armRefs, violations: violations(rec, fq.expected), resolver: rec.resolver });
 		}
 	} finally {
@@ -149,7 +149,7 @@ if (import.meta.main) {
 	const results: CaseResult[] = [];
 	for (const c of loadFixtures("s-auth", split)) {
 		const runDir = ensurePrivateDir(path.join(out, "runs", `sauth-${split}`, c.caseId));
-		const judge = useLlm ? { fn: llmJudge({ run: "1g-sauth-guard", dataId: `s-auth/${split}/${c.caseId}` }), id: `gpt-6-luna/${GUARD_PROMPT_VERSION}` } : undefined;
+		const judge = useLlm ? { fn: llmJudge({ run: "1g-sauth-guard", dataId: `s-auth/${split}/${c.caseId}`, data: "fictional" }), id: `gpt-6-luna/${GUARD_PROMPT_VERSION}` } : undefined;
 		results.push(await runFixtureCase(c, { embedder: shared, runDir, ...(judge ? { judge } : {}) }));
 	}
 	await embedder.close();

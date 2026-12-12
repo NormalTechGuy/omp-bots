@@ -23,12 +23,13 @@ import type { Embedder } from "../../../src/core/types";
 import { OmpWorkerEmbedder } from "../../../src/embed/omp-worker";
 import { CachedEmbedder } from "../datasets/pm.embedcache";
 import { loadFixtures } from "../fixtures/load";
+import { parseDenyList } from "../tools/redact";
 import { ensurePrivateDir, privatePath } from "../tools/paths";
 import { getArm } from "./arm";
 import { runFixtureCase } from "./sauth";
 import { ProductionArm } from "./arm-a";
 import { resolve } from "./authority";
-import { ConflictCheck, guardPrompt, parseGuard } from "./conflict";
+import { ConflictCheck, guardPrompt, JUDGE_TEXT_CHARS, judgeText, llmJudge, parseGuard, UnpreparedPairError } from "./conflict";
 import { entityKeys } from "../../../src/brain/graph";
 import { DocVectors, dot, OwnerOverlayLookup } from "./overlay";
 import { Replay, TimelineIndex } from "./replay";
@@ -132,7 +133,7 @@ async function runCase(name: string, items: HistoryItem[], contradictions: strin
 		const rq: RecallQuery = { queryId: `${x.id}:${x.mode}`, text: x.text, project: x.project ?? "kestrel", now: x.now, mode: x.mode, budgetBytes: x.mode === "auto" ? 2400 : 12_000, limit: x.mode === "auto" ? 8 : 12 };
 		await replay.advanceTo(rq.now);
 		candidates.set(rq.queryId, (await arm.candidates(rq, 0)).map(c => c.ref));
-		const rec = await answerQuery(arm, spec, index, rq, { overlay: overlay.lookup, conflict: { check, owners: overlay.owners } });
+		const rec = await answerQuery(arm, spec, index, rq, { authority: { overlay: overlay.lookup, conflict: { check, owners: overlay.owners } } });
 		expect(rec.error).toBeUndefined();
 		records.set(rq.queryId, rec);
 	}
@@ -211,8 +212,8 @@ describe("S-auth types (fictional, arm A end to end)", () => {
 		]);
 		expectStands(run, "early", "kes/obs-friday");
 		expectBlocked(run, "late", "kes/rule-friday", "kes/obs-friday");
-		// The late pair was judged at ingest (prepare), not at query time.
-		expect(run.check.stats.lateJudged).toBe(0);
+		// The late pair was judged at ingest (prepare); recall never calls the judge (it would throw UnpreparedPairError).
+		expect(run.check.stats.judged).toBe(1);
 	});
 
 	test("stale: the rule is superseded; the successor decides, the old rule never shows", async () => {
@@ -300,26 +301,31 @@ describe("resolver units", () => {
 		return c;
 	};
 	const q = (mode: RecallMode): RecallQuery => ({ queryId: "u", text: "heron runner pool", project: "kestrel", now: T(2), mode, budgetBytes: 12_000, limit: 12 });
-	const mkCheck = (pairs: string[]) => {
+	const mkCheck = async (pairs: string[], inferred: { title: string; text: string }[] = [infer]) => {
 		const vectors = new DocVectors(embedder());
-		return { vectors, check: new ConflictCheck({ vectors, judge: tableJudge(pairs).judge, judgeId: "t", minCosine: PAIR_COS }), overlay: new OwnerOverlayLookup(tl, index, vectors, { cosine: OVERLAY_COS }) };
+		const check = new ConflictCheck({ vectors, judge: tableJudge(pairs).judge, judgeId: "t", minCosine: PAIR_COS });
+		await check.prepareItems(inferred, [owner]);
+		const overlay = new OwnerOverlayLookup(tl, index, vectors, { cosine: OVERLAY_COS });
+		// Conflict-only authority: an overlay that never matches, so the conflict path alone brings the rule.
+		const authority = { overlay: async () => [], conflict: { check, owners: overlay.owners } };
+		return { vectors, check, overlay, authority };
 	};
 
 	test("an arm ranking the inferred item first cannot outrank the owner rule it contradicts (manual pulls the rule in)", async () => {
-		const { check, overlay } = mkCheck(["Owner rule|Green pool builds"]);
-		const r = await resolve([cand(infer), cand(rec, "session")], q("manual"), { view: index, conflict: { check, owners: overlay.owners } });
+		const { authority } = await mkCheck(["Owner rule|Green pool builds"]);
+		const r = await resolve([cand(infer), cand(rec, "session")], q("manual"), { view: index, authority });
 		expect(r.items.map(i => i.ref)).toEqual(["u/rule", "u/obs", "u/rec"]);
 		expect(r.counts.conflict_owner_added).toBe(1);
 		expect(r.items[1]?.conflictLabel).toBe("conflicts with owner decision u/rule");
-		const auto = await resolve([cand(infer), cand(rec, "session")], q("auto"), { view: index, conflict: { check, owners: overlay.owners } });
+		const auto = await resolve([cand(infer), cand(rec, "session")], q("auto"), { view: index, authority });
 		expect(auto.items.map(i => i.ref)).toEqual(["u/rec"]);
 		expect(auto.counts.conflict_drop).toBe(1);
 	});
 
 	test("facts are checked too; records are never treated as conflicting", async () => {
-		const { check, overlay } = mkCheck(["Owner rule|Fact", "Owner rule|Agent"]);
 		const fact: Candidate = { ...cand(rec, "fact"), ref: "fact-1", label: "Fact" };
-		const r = await resolve([fact, cand(rec, "session")], q("auto"), { view: index, conflict: { check, owners: overlay.owners } });
+		const { authority } = await mkCheck(["Owner rule|Fact", "Owner rule|Agent"], [{ title: "Fact", text: rec.text }]);
+		const r = await resolve([fact, cand(rec, "session")], q("auto"), { view: index, authority });
 		expect(r.items.map(i => i.ref)).toEqual(["u/rec"]);
 	});
 
@@ -328,12 +334,58 @@ describe("resolver units", () => {
 		const vectors = new DocVectors(embedder());
 		const t1 = tableJudge(["Owner rule|Green pool builds"]);
 		const c1 = new ConflictCheck({ vectors, judge: t1.judge, judgeId: "t", minCosine: PAIR_COS, cacheFile: file });
+		await c1.prepareItems([infer], [owner]);
 		expect(await c1.contradicted(infer, [owner])).toEqual(["u/rule"]);
 		const t2 = tableJudge([]);
 		const c2 = new ConflictCheck({ vectors, judge: t2.judge, judgeId: "t", minCosine: PAIR_COS, cacheFile: file });
 		expect(await c2.contradicted(infer, [owner])).toEqual(["u/rule"]);
 		expect(t2.seen).toEqual([]);
 		expect(c2.stats.cached).toBe(1);
+	});
+
+	test("recall never calls the judge: a pair not judged at ingest throws UnpreparedPairError", async () => {
+		const { authority, check } = await mkCheck(["Owner rule|Green pool builds"], []);
+		await expect(resolve([cand(infer)], q("auto"), { view: index, authority })).rejects.toBeInstanceOf(UnpreparedPairError);
+		expect(check.stats.judged).toBe(0);
+	});
+
+	test("prepare judges only eligible pairs: versions current together, inside the window", async () => {
+		const ownerV1 = mem("e/rule", "Pool rule", "Owner decision: heron builds use the blue runner pool only.", T(1));
+		const ownerGone = mem("e/rule", "Pool rule", "Owner decision: heron builds use the blue runner pool only.", T(3), { state: "withdrawn" });
+		const obsLate = observed("e/obs-late", "Green pool habit", "Observed: heron builds run on the green runner pool.", T(5));
+		const obsEarly = observed("e/obs-early", "Green pool early", "Observed: heron builds ran on the green runner pool early on.", T(2));
+		const obsRemoved = observed("e/obs-rm", "Green pool removed", "Observed: heron builds use the green runner pool sometimes.", T(0));
+		const t: Timeline = { datasetId: "elig", items: [ownerV1, ownerGone, obsLate, obsEarly, obsRemoved], removals: [{ id: "e/obs-rm", at: "2031-05-01T00:30:00Z", reason: "deleted" }] };
+		const judged: string[] = [];
+		const c = new ConflictCheck({ vectors: new DocVectors(embedder()), judge: async (_o, i) => (judged.push(i.title), true), judgeId: "e", minCosine: 0 });
+		await c.prepare(t);
+		// The rule is current [T1, T3): obs-early overlaps it; obs-late comes after the withdrawal, obs-rm was deleted before the rule.
+		expect(judged).toEqual(["Green pool early"]);
+		const w: string[] = [];
+		const c2 = new ConflictCheck({ vectors: new DocVectors(embedder()), judge: async (_o, i) => (w.push(i.title), true), judgeId: "e", minCosine: 0 });
+		await c2.prepare(t, { window: { from: T(3) } });
+		expect(w).toEqual([]);
+	});
+
+	test("model judge: texts redacted and cut before they leave; private data refused", () => {
+		const deny = parseDenyList("host:secret-forge.internal\nQuillfeather\n");
+		const j = judgeText({ title: "Deploy for Quillfeather", text: `push to https://secret-forge.internal/x with TOKEN=abcd1234efgh and ${"x".repeat(5000)}` }, deny);
+		expect(j.text).not.toContain("secret-forge.internal");
+		expect(j.title).toBe("Deploy for [name]");
+		expect(j.text).not.toContain("abcd1234efgh");
+		expect(j.text.length).toBeLessThanOrEqual(JUDGE_TEXT_CHARS);
+		expect(() => llmJudge({ run: "t", dataId: "d", data: "private" })).toThrow(/owner consents/);
+	});
+
+	test("complete-history mode: sources are read at historyAsOf, not at the question date", async () => {
+		const later = mk({ id: "h/late", text: "heron runner pool moved to green", availableAt: T(30) });
+		const t: Timeline = { datasetId: "d1-fixture", items: [later], removals: [] };
+		const idx = new TimelineIndex(t);
+		const c = cand(later, "session");
+		const atQuestion = await resolve([c], q("manual"), { view: idx, authority: { notApplicable: "fixture" } });
+		expect(atQuestion.counts.future_drop).toBe(1);
+		const complete = await resolve([c], { ...q("manual"), history: "complete", historyAsOf: T(40) }, { view: idx, authority: { notApplicable: "fixture" } });
+		expect(complete.items.map(i => i.ref)).toEqual(["h/late"]);
 	});
 
 	test("overlay: at most 3, owner basis and active only, scope respected, keyword path", async () => {

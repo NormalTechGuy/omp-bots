@@ -25,9 +25,12 @@
  * production unit per physical copy, each indexed once its copy is available
  * (≤ the replay watermark).
  *
- * State: the index SQLite plus a small JSON of live units; every item
- * version ever delivered is kept in an append-only store, so `restore` works
- * in a fresh process. Settle fails closed when embedded units lack vectors.
+ * State: the index SQLite plus a small JSON of live units; every delivered
+ * item row is kept in an append-only store keyed by its occurrence (sha256 of
+ * the row), so `restore` reproduces exactly the rows (dates, metadata) live
+ * at the snapshot, also in a fresh process. A row with an unchanged id and
+ * version but new metadata (an update event) re-indexes its unit. Settle
+ * fails closed unless every embeddable unit has a current vector.
  */
 
 import { Database } from "bun:sqlite";
@@ -158,14 +161,12 @@ function keepOpen(e: Embedder | null): Embedder | null {
 	return e ? { model: e.model, embed: (t, r) => e.embed(t, r), close: async () => {} } : null;
 }
 
-interface LiveRef {
-	item: string;
-	version: string;
-}
+/** A delivered row of an item, exactly (sha256 of its JSON): same id and version may arrive again with new metadata. */
+const occurrenceOf = (json: string) => new Bun.CryptoHasher("sha256").update(json).digest("hex");
 
 interface ArmState {
-	/** Unit id → item version. */
-	live: [string, LiveRef][];
+	/** Unit id → occurrence of the item row it was indexed from. */
+	live: [string, string][];
 	/** Path key → unit ids (library and doc units). */
 	paths: [string, string[]][];
 	/** Session copies already indexed. */
@@ -183,6 +184,8 @@ export class ProductionArm implements MemoryArm {
 	#live = new Map<string, HistoryItem>();
 	#paths = new Map<string, Set<string>>();
 	#copies = new Set<string>();
+	/** Occurrence of each delivered row object. */
+	readonly #occ = new WeakMap<HistoryItem, string>();
 
 	constructor(o: ProductionArmOptions) {
 		this.#o = o;
@@ -196,7 +199,7 @@ export class ProductionArm implements MemoryArm {
 		const dir = ensurePrivateDir(o.dir);
 		this.#dbPath = path.join(dir, "index.sqlite");
 		this.#store = new Database(assertPrivate(path.join(dir, "items.sqlite")), { create: true, strict: true });
-		this.#store.run("CREATE TABLE IF NOT EXISTS items (id TEXT NOT NULL, version TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY (id, version))");
+		this.#store.run("CREATE TABLE IF NOT EXISTS occurrences (occ TEXT PRIMARY KEY, json TEXT NOT NULL)");
 		this.#index = this.#open();
 	}
 
@@ -247,12 +250,15 @@ export class ProductionArm implements MemoryArm {
 	}
 
 	async ingest(items: HistoryItem[], removed: string[] = [], asOf?: string): Promise<void> {
-		const put = this.#store.query("INSERT OR IGNORE INTO items (id, version, json) VALUES (?, ?, ?)");
+		const put = this.#store.query("INSERT OR IGNORE INTO occurrences (occ, json) VALUES (?, ?)");
 		const sessionDrafts: UnitDraft[] = [];
 		const changed = new Set<string>();
 		const watermark = asOf === undefined ? Number.POSITIVE_INFINITY : Date.parse(asOf);
 		for (const it of items) {
-			put.run(it.id, it.version, JSON.stringify(it));
+			const json = JSON.stringify(it);
+			const occ = occurrenceOf(json);
+			put.run(occ, json);
+			this.#occ.set(it, occ);
 			const copies = it.unit?.copies;
 			const base = draftOf(it);
 			// Production indexes no session unit without words (entryUnit returns none for an empty message).
@@ -260,7 +266,16 @@ export class ProductionArm implements MemoryArm {
 			if (base.source === "session" && copies?.length) {
 				// One production unit per physical copy, indexed once the copy is available.
 				for (const c of copies) {
-					if (this.#copies.has(c.id) || Date.parse(c.availableAt) > watermark) continue;
+					if (this.#copies.has(c.id)) {
+						// The same entry again with new metadata (an update event): re-index the copy from the new row.
+						const prev = this.#live.get(c.id);
+						if (prev && prev !== it && this.#occ.get(prev) !== occ) {
+							this.#live.set(c.id, it);
+							sessionDrafts.push(this.#draft(it, c.id, c.path));
+						}
+						continue;
+					}
+					if (Date.parse(c.availableAt) > watermark) continue;
 					this.#copies.add(c.id);
 					this.#live.set(c.id, it);
 					const d = this.#draft(it, c.id, c.path);
@@ -307,10 +322,26 @@ export class ProductionArm implements MemoryArm {
 		await this.#index.replacePath(source, p, drafts, source === "doc" ? project : undefined);
 	}
 
+	/**
+	 * Fail closed on vector coverage: every unit that should be embedded must
+	 * have a vector of the current model for its current text, counted
+	 * directly in the index (missingVectors() is empty while a batch is queued
+	 * or during the embedder's retry cooldown, so it cannot prove coverage).
+	 */
 	async settle(): Promise<SettleResult> {
 		await this.#index.embedded();
-		const pending = this.#o.embedder ? this.#index.missingVectors(1_000_000).length : 0;
-		return { ok: pending === 0, failed: 0, pending };
+		const model = this.#o.embedder?.model;
+		if (!model) return { ok: true, failed: 0, pending: 0 };
+		const db = new Database(this.#dbPath, { readonly: true });
+		try {
+			const n = (sql: string, ...args: string[]) => db.query<{ n: number }, string[]>(sql).get(...args)?.n ?? 0;
+			const expected = n("SELECT count(*) AS n FROM units WHERE embed = 1");
+			const present = n("SELECT count(*) AS n FROM units u JOIN vectors v ON v.rowid = u.rowid AND v.model = ? AND v.hash = u.hash WHERE u.embed = 1", model);
+			const pending = expected - present;
+			return { ok: pending === 0, failed: 0, pending };
+		} finally {
+			db.close();
+		}
 	}
 
 	async candidates(q: RecallQuery, overfetchRound: number): Promise<Candidate[]> {
@@ -361,7 +392,7 @@ export class ProductionArm implements MemoryArm {
 		}
 		fs.chmodSync(dst, 0o600);
 		const state: ArmState = {
-			live: [...this.#live].map(([u, it]) => [u, { item: it.id, version: it.version }]),
+			live: [...this.#live].map(([u, it]) => [u, this.#occ.get(it) ?? occurrenceOf(JSON.stringify(it))]),
 			paths: [...this.#paths].map(([k, s]) => [k, [...s]]),
 			copies: [...this.#copies],
 		};
@@ -376,17 +407,17 @@ export class ProductionArm implements MemoryArm {
 		fs.copyFileSync(path.join(dir, "index.sqlite"), this.#dbPath);
 		fs.chmodSync(this.#dbPath, 0o600);
 		this.#index = this.#open();
-		const get = this.#store.query<{ json: string }, [string, string]>("SELECT json FROM items WHERE id = ? AND version = ?");
+		const get = this.#store.query<{ json: string }, [string]>("SELECT json FROM occurrences WHERE occ = ?");
 		const items = new Map<string, HistoryItem>();
 		this.#live = new Map(
-			state.live.map(([u, ref]) => {
-				const k = `${ref.item}\u0000${ref.version}`;
-				let it = items.get(k);
+			state.live.map(([u, occ]) => {
+				let it = items.get(occ);
 				if (!it) {
-					const row = get.get(ref.item, ref.version);
-					if (!row) throw new Error(`restore ${tag}: item ${ref.item}@${ref.version} missing from the store`);
+					const row = get.get(occ);
+					if (!row) throw new Error(`restore ${tag}: occurrence ${occ} missing from the store`);
 					it = JSON.parse(row.json) as HistoryItem;
-					items.set(k, it);
+					items.set(occ, it);
+					this.#occ.set(it, occ);
 				}
 				return [u, it];
 			}),
