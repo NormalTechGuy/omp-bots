@@ -25,7 +25,10 @@ const alphaLines = [
 	msg("a1", "o1", 2, "assistant", "Starting #12"),
 	// A custom message stamped when queued (m=2) but written after a later line (m=3).
 	JSON.stringify({ type: "message", id: "t1", parentId: "a1", timestamp: at(3), message: { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] } }),
-	JSON.stringify({ type: "custom_message", id: "c1", parentId: "t1", timestamp: at(2), customType: "irc:incoming", content: "late note" }),
+	// Bookkeeping: a usage entry off a stale leaf (no rewind) and one the next entry hangs off.
+	JSON.stringify({ type: "model_usage", id: "u1", parentId: "o1", timestamp: at(3) }),
+	JSON.stringify({ type: "model_usage", id: "u2", parentId: "t1", timestamp: at(3) }),
+	JSON.stringify({ type: "custom_message", id: "c1", parentId: "u2", timestamp: at(2), customType: "irc:incoming", content: "late note" }),
 	msg("o2", "c1", 5, "user", "Now !7 please"),
 	msg("a2", "o2", 6, "assistant", "Reviewing !7"),
 	JSON.stringify({ type: "compaction", id: "k1", parentId: "a2", timestamp: at(7), summary: "summary text", firstKeptEntryId: "a2" }),

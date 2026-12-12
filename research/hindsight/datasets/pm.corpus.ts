@@ -194,23 +194,38 @@ export function buildSessions(files: SessionFile[], projectRoots: Record<string,
 	const onBranch = new Map<string, number>();
 	let unknownParents = 0;
 	let rewinds = 0;
+	let sideCuts = 0;
+	const usageParent = new Map<string, string>();
 	const itemIdOf = (c: Canonical) => c.copies.find(x => x.unit)?.unit?.id;
 	const idToCanon = new Map<string, Canonical>();
 	for (const c of seq) {
 		const id = String(c.entry.id);
 		idToCanon.set(id, c);
-		if (BOOKKEEPING.has(c.entry.type)) continue;
-		const parent = typeof c.entry.parentId === "string" ? c.entry.parentId : undefined;
+		if (c.entry.type === "title" || c.entry.type === "session") continue;
+		const rawParent = typeof c.entry.parentId === "string" ? c.entry.parentId : undefined;
+		// model_usage entries are bookkeeping written beside the conversation, often off a stale leaf;
+		// they never move the branch, and an entry hanging off one hangs off that one's own parent.
+		const parent = rawParent !== undefined ? (usageParent.get(rawParent) ?? rawParent) : undefined;
+		if (c.entry.type === "model_usage") {
+			if (parent !== undefined) usageParent.set(id, parent);
+			continue;
+		}
 		if (parent !== undefined && onBranch.has(parent) && branch[branch.length - 1] !== parent) {
 			const cut = (onBranch.get(parent) ?? 0) + 1;
 			const when = c.copies[0]?.line.writeTime ?? "";
+			let removed = 0;
 			for (const gone of branch.splice(cut)) {
 				onBranch.delete(gone);
 				const gc = idToCanon.get(gone);
 				const gid = gc && itemIdOf(gc);
-				if (gid) removals.push({ id: gid, at: when, reason: "branch-rewind" });
+				if (gid) {
+					removals.push({ id: gid, at: when, reason: "branch-rewind" });
+					removed++;
+				}
 			}
-			rewinds++;
+			// A cut that drops no indexed entry (only non-unit entries such as tool-start markers) is counted apart.
+			if (removed > 0) rewinds++;
+			else sideCuts++;
 		} else if (parent !== undefined && !onBranch.has(parent)) unknownParents++;
 		onBranch.set(id, branch.length);
 		branch.push(id);
@@ -324,6 +339,7 @@ export function buildSessions(files: SessionFile[], projectRoots: Record<string,
 			canonicalEntries: seq.length,
 			copiedEntries: seq.filter(c => c.copies.length > 1).length,
 			rewinds,
+			sideCuts,
 			rewindRemovals: removals.length,
 			unknownParents,
 			blocks: blocks.length,
