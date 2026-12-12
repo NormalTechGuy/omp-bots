@@ -71,7 +71,9 @@ const modelDir = arg("model-dir", privatePath("models", "hs-rerank-1"));
 const batch = Number(arg("batch", "16"));
 const threads = Number(arg("threads", "4"));
 const arena = arg("arena", "0") === "1";
-const result: Record<string, unknown> = { mode, label, bun: Bun.version, model: path.basename(modelDir), batch, threads, arena, loadavg: fs.readFileSync("/proc/loadavg", "utf8").trim() };
+/** Pair truncation in tokens (hs-rerank-1 default 8,192; a lower cap bounds the longest batch's memory). */
+const maxTokensArg = Number(arg("max-tokens", "8192"));
+const result: Record<string, unknown> = { mode, label, bun: Bun.version, model: path.basename(modelDir), batch, threads, arena, maxTokens: maxTokensArg, loadavg: fs.readFileSync("/proc/loadavg", "utf8").trim() };
 
 async function latency(rr: Reranker, n: number): Promise<{ cold: number; warm: ReturnType<typeof stats>; pools: number }> {
 	const pools = jsonl<{ query: string; docs: string[] }>(path.join(OUT, "pools-dev.jsonl")).filter(p => p.docs.length >= n);
@@ -102,6 +104,8 @@ function workerCmd(extra: string[] = []): string[] {
 		"--batch",
 		String(batch),
 		...(arena ? ["--arena"] : []),
+		"--max-tokens",
+		String(maxTokensArg),
 		...extra,
 	];
 }
@@ -111,7 +115,7 @@ const gpuCmd = (idleMs: number): string[] => [VENV_PY, path.join(repoRoot(), "re
 if (mode === "inproc") {
 	const n = Number(arg("n"));
 	const base = procMb("self", "VmRSS");
-	const rr = new OnnxReranker({ modelDir, threads, arena, batch });
+	const rr = new OnnxReranker({ modelDir, threads, arena, batch, maxTokens: maxTokensArg });
 	const t0 = performance.now();
 	await rr.load();
 	const loadMs = Math.round(performance.now() - t0);
@@ -168,8 +172,7 @@ if (mode === "inproc") {
 	await gpu.close();
 	await cpu.close();
 } else if (mode === "c4") {
-	const maxTokens = Number(arg("max-tokens", "8192"));
-	const rr = new OnnxReranker({ modelDir, threads, batch, maxTokens });
+	const rr = new OnnxReranker({ modelDir, threads, batch, maxTokens: maxTokensArg });
 	const sets = jsonl<{ qtok: string; type: string; query: string; gold: number; docs: string[] }>(path.join(OUT, "c4-dev.jsonl"));
 	const per: { qtok: string; type: string; rank: number }[] = [];
 	for (const s of sets) {
@@ -186,7 +189,7 @@ if (mode === "inproc") {
 		t.n++;
 		if (r.rank === 1) t.at1++;
 	}
-	Object.assign(result, { maxTokens, n: per.length, goldAt1: at(1), goldAt5: at(5), mrr: Math.round((per.reduce((a, r) => a + 1 / r.rank, 0) / per.length) * 1000) / 1000, byType, per });
+	Object.assign(result, { n: per.length, goldAt1: at(1), goldAt5: at(5), mrr: Math.round((per.reduce((a, r) => a + 1 / r.rank, 0) / per.length) * 1000) / 1000, byType, per });
 } else {
 	throw new Error("usage: rerank-bench.ts inproc|worker|gpu|fallback|c4 [options]");
 }
