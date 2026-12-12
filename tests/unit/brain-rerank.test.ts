@@ -2,7 +2,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BrainIndex } from "../../src/brain/index";
-import { datePrefix, FallbackReranker, OnnxReranker, pairDoc, WorkerReranker } from "../../src/brain/rerank";
+import { datePrefix, FallbackReranker, mergeGateEntries, OnnxReranker, pairDoc, WorkerReranker } from "../../src/brain/rerank";
 import type { BrainExperiments, RerankEvent, RerankExperiment, Reranker, SearchQuery, UnitDraft } from "../../src/core/types";
 import { ConceptEmbedder, removeTempDirs, tempDir } from "./brain-fixtures";
 
@@ -194,6 +194,19 @@ describe("M2 reranker gate for automatic recall", () => {
 	test("all below τ: the bundle is empty", async () => {
 		const { b } = await pair(units, t => ({ rerank: rerank(new TagReranker(), t, { auto: { mode: "replace", threshold: 0.95 } }) }));
 		expect(await b.search(query)).toEqual([]);
+	});
+
+	test("a successor reached on several paths passes the floor when any path does and keeps every path", () => {
+		const row = (rowid: number) => ({ rowid });
+		const merged = mergeGateEntries([
+			{ row: row(7), floor: false, via: new Set(["link"]) },
+			{ row: row(3), floor: false, via: new Set(["keyword"]) },
+			{ row: row(7), floor: true, via: new Set(["vector"]) },
+		]);
+		expect(merged.map(e => [e.row.rowid, e.floor, [...e.via].sort()])).toEqual([
+			[7, true, ["link", "vector"]],
+			[3, false, ["keyword"]],
+		]);
 	});
 
 	test("a superseded memory is scored as its current successor", async () => {

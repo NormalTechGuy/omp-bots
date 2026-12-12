@@ -86,6 +86,32 @@ export async function scoreOrFallback(rr: RerankExperiment, mode: RerankEvent["m
 	}
 }
 
+/** One M2 gate candidate: a unit, whether it passed today's absolute floor, and how it was reached. */
+export interface GateEntry<R extends { rowid: number }, V> {
+	row: R;
+	floor: boolean;
+	via: Set<V>;
+}
+
+/**
+ * M2's pool: one entry per unit, in first-reached order. A unit reached on
+ * several paths (a current unit and a superseded one standing in for it, or
+ * two superseded memories with one successor) passes the floor when any path
+ * does, and keeps every path's `via`.
+ */
+export function mergeGateEntries<R extends { rowid: number }, V>(entries: readonly GateEntry<R, V>[]): GateEntry<R, V>[] {
+	const byRow = new Map<number, GateEntry<R, V>>();
+	for (const e of entries) {
+		const first = byRow.get(e.row.rowid);
+		if (!first) byRow.set(e.row.rowid, { row: e.row, floor: e.floor, via: new Set(e.via) });
+		else {
+			first.floor ||= e.floor;
+			for (const v of e.via) first.via.add(v);
+		}
+	}
+	return [...byRow.values()];
+}
+
 export function sigmoid(x: number): number {
 	return 1 / (1 + Math.exp(-x));
 }

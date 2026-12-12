@@ -26,7 +26,7 @@ import {
 } from "../core/types";
 import { wikiTarget } from "../library/frontmatter";
 import { queryTerms, trigramMatch, wordsMatch } from "./tokenize";
-import { AUTO_CANDIDATES, AUTO_MIN_COSINE, AUTO_MIN_SHARE, pairDoc, scoreOrFallback } from "./rerank";
+import { AUTO_CANDIDATES, AUTO_MIN_COSINE, AUTO_MIN_SHARE, type GateEntry, mergeGateEntries, pairDoc, scoreOrFallback } from "./rerank";
 import { parseWindow, type TemporalCandidate, temporalEntries, temporalFactor, type TimeWindow } from "./temporal";
 import { DEFAULT_SEED_MIN_COS, GraphStore, SEEDS } from "./graph";
 
@@ -815,20 +815,15 @@ export class BrainIndex {
 			if ((cosine?.get(rowid) ?? -1) >= minCos || (shares?.get(rowid) ?? 0) >= minShare) ranked.push({ row, score: e.score, via: e.via });
 		}
 		ranked.sort(byScoreThenId);
-		const pool: { row: UnitRow; floor: boolean; via: Set<Via> }[] = [];
-		const seen = new Set<number>();
-		const take = (row: UnitRow, floor: boolean, via: Set<Via>): void => {
-			if (seen.has(row.rowid)) return;
-			seen.add(row.rowid);
-			pool.push({ row, floor, via });
-		};
+		const entries: GateEntry<UnitRow, Via>[] = [];
 		for (const c of ranked.slice(0, Math.max(0, Math.floor(gate.candidates ?? AUTO_CANDIDATES)))) {
 			const floor = relevance(c.row) !== undefined;
-			if (current(c.row, q)) take(c.row, floor, c.via);
+			if (current(c.row, q)) entries.push({ row: c.row, floor, via: c.via });
 			else if (c.row.state === "superseded") {
-				for (const next of this.#successors(c.row.rowid)) if (eligible(next, q) && current(next, q)) take(next, floor, new Set<Via>(["link"]));
+				for (const next of this.#successors(c.row.rowid)) if (eligible(next, q) && current(next, q)) entries.push({ row: next, floor, via: new Set<Via>(["link"]) });
 			}
 		}
+		const pool = mergeGateEntries(entries);
 		const docs = pool.map(p => pairDoc(p.row.title, rr.text(this.#toUnit(p.row)) ?? "", terms, p.row.ts, rr.datePrefix));
 		const probs = await scoreOrFallback(rr, "auto", q.text, docs);
 		if (!probs) return undefined;
