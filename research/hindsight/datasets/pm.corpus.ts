@@ -167,7 +167,13 @@ export interface SessionsResult {
 
 const BOOKKEEPING = new Set(["model_usage", "title", "session"]);
 
-export function buildSessions(files: SessionFile[], projectRoots: Record<string, string>): SessionsResult {
+/**
+ * Canonical entries, active branch, blocks and items of one or more session journals.
+ * `splitAtOwner: false` (worker transcripts, whose "user" messages are task prompts) splits blocks
+ * only at compaction kept points.
+ */
+export function buildSessions(files: SessionFile[], projectRoots: Record<string, string>, opts: { splitAtOwner?: boolean } = {}): SessionsResult {
+	const splitAtOwner = opts.splitAtOwner !== false;
 	const byKey = new Map<string, Canonical>();
 	const seq: Canonical[] = [];
 	files.forEach((f, fileNo) => {
@@ -250,7 +256,7 @@ export function buildSessions(files: SessionFile[], projectRoots: Record<string,
 	const members: Canonical[][] = [];
 	for (const c of seq) {
 		if (BOOKKEEPING.has(c.entry.type)) continue;
-		const owner = c.copies[0]?.unit?.kind === "owner";
+		const owner = splitAtOwner && c.copies[0]?.unit?.kind === "owner";
 		const kept = keptIds.has(String(c.entry.id));
 		if (members.length === 0 || owner || kept) {
 			members.push([]);
