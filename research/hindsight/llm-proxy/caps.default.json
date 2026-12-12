@@ -1,0 +1,13 @@
+{
+  "_comment": "Design v2 §0 totals and §11 per-batch sub-caps (tokens). The reserve is total minus the batch sub-caps; it is released only by `ledger.py grant`.",
+  "subscriptions": {
+    "openai-codex": {
+      "total": 40000000,
+      "batches": { "1": 6000000, "2": 5500000, "3": 11500000, "4": 12000000, "5": 2000000 }
+    },
+    "anthropic": {
+      "total": 5000000,
+      "batches": { "1": 300000, "2": 400000, "3": 0, "4": 2900000, "5": 100000 }
+    }
+  }
+}

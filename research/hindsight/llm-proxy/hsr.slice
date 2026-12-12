@@ -1,0 +1,12 @@
+# Design v2 §0 LOCAL RESOURCES: every Hindsight-research process runs in this user slice.
+# Install: job.py install-slice (copies to ~/.config/systemd/user/hsr.slice and reloads).
+# Nice=10 and UMask=0077 are per-unit settings; job.py sets them on every unit it starts.
+[Unit]
+Description=Hindsight research for omp-bots (bounded)
+
+[Slice]
+MemoryAccounting=yes
+MemoryMax=10G
+CPUAccounting=yes
+CPUQuota=800%
+TasksAccounting=yes
