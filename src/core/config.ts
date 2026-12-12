@@ -4,9 +4,11 @@ import * as path from "node:path";
 import {
 	type AgentConfig,
 	type BotsConfig,
+	type BrainSettings,
 	DEFAULT_BRAIN,
 	DEFAULT_CONTEXT,
 	DEFAULT_OBSERVER,
+	DEFAULT_RERANK,
 	type Identity,
 } from "./types";
 
@@ -31,6 +33,26 @@ export function stateRoot(env: Record<string, string | undefined> = process.env)
 	if (env.OMP_BOTS_STATE_DIR) return env.OMP_BOTS_STATE_DIR;
 	const base = env.XDG_STATE_HOME || path.join(homeDir(env), ".local", "state");
 	return path.join(base, "omp-bots");
+}
+
+/** The installed application folder (install.sh copies the app there; the reranker model lives under it). */
+export function appRoot(env: Record<string, string | undefined> = process.env): string {
+	if (env.OMP_BOTS_SHARE) return env.OMP_BOTS_SHARE;
+	const base = env.XDG_DATA_HOME || path.join(homeDir(env), ".local", "share");
+	return path.join(base, "omp-bots");
+}
+
+/** An agent's brain settings over the defaults; `rerank: true` or an object turns the reranker on. */
+export function brainSettings(brain: AgentConfig["brain"], env: Record<string, string | undefined> = process.env): BrainSettings {
+	const { rerank, ...rest } = brain ?? {};
+	const on = rerank === true ? {} : rerank || undefined;
+	return {
+		...DEFAULT_BRAIN,
+		...rest,
+		rerank: on
+			? { ...DEFAULT_RERANK, ...on, modelDir: expandHome(on.modelDir ?? path.join(appRoot(env), "models", "hs-rerank-1"), env) }
+			: false,
+	};
 }
 
 export class ConfigError extends Error {}
@@ -135,6 +157,6 @@ export function resolveIdentity(opts: ResolveOptions): Identity | undefined {
 		profileDir: path.join(homeDir(env), ".omp", "profiles", profile, "agent"),
 		context: { ...DEFAULT_CONTEXT, ...agent.context },
 		observer: { ...DEFAULT_OBSERVER, ...agent.observer },
-		brain: { ...DEFAULT_BRAIN, ...agent.brain },
+		brain: brainSettings(agent.brain, env),
 	};
 }

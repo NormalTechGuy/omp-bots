@@ -10,13 +10,14 @@ import { completeSimple } from "@oh-my-pi/pi-ai";
 import { getActiveProfile } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { BrainIndex } from "../brain/index";
+import { BrainIndex, type IndexRerank } from "../brain/index";
+import { missingModelFiles, WorkerReranker } from "../brain/rerank";
 import { ContextService, formatBundle } from "../brain/service";
 import { buildFold } from "../context/fold";
 import { findByPointer } from "../context/recall";
 import { decideCut, latestCut, messageChars, projectView } from "../context/view";
 import { loadConfig, resolveIdentity, stateRoot } from "../core/config";
-import { CUT_ENTRY_TYPE, type CutRecord, type Identity, type ImageBlock, type ModelCaller, type Msg, type SessionEntryLike } from "../core/types";
+import { CUT_ENTRY_TYPE, type CutRecord, type Identity, type ImageBlock, type ModelCaller, type Msg, type RerankSettings, type SessionEntryLike } from "../core/types";
 import { OmpWorkerEmbedder } from "../embed/omp-worker";
 import { commitLibrary } from "../library/git";
 import { Library, sha256 } from "../library/notes";
@@ -119,6 +120,27 @@ function trace(event: string, data?: Record<string, unknown>): void {
 	fs.appendFileSync(file, `${JSON.stringify({ t: new Date().toISOString(), event, ...data })}\n`);
 }
 
+/**
+ * The reranker for brain_search: a worker process run by this omp's own
+ * executable (a Bun binary, BUN_BE_BUN=1), or undefined with a notice when the
+ * model files are missing (search then keeps its usual order).
+ */
+function rerankerFor(s: RerankSettings, ctx: ExtensionContext): IndexRerank | undefined {
+	const missing = missingModelFiles(s.modelDir);
+	if (missing.length) {
+		trace("rerank:off", { modelDir: s.modelDir, missing });
+		ctx.ui?.notify?.(`omp-bots: brain.rerank is on but ${missing.join(", ")} is missing in ${s.modelDir}; searching without it (install.sh --reranker fetches the model)`, "warning");
+		return undefined;
+	}
+	const worker = path.join(import.meta.dir, "..", "brain", "rerank-worker.ts");
+	const reranker = new WorkerReranker({
+		model: path.basename(s.modelDir),
+		cmd: [process.execPath, worker, "--model-dir", s.modelDir, "--threads", String(s.threads), "--max-tokens", String(s.maxTokens), "--idle-ms", String(s.idleMinutes * 60_000)],
+		env: { BUN_BE_BUN: "1" },
+	});
+	return { reranker, candidates: s.candidates, timeoutMs: s.timeoutMs, coldTimeoutMs: s.coldTimeoutMs, onEvent: e => trace("rerank", { ...e }) };
+}
+
 /** An image of a recalled original, with its content hash and the blob file that holds it, when there is one. */
 interface RecalledImage {
 	data: string;
@@ -219,7 +241,14 @@ export default function ompBots(pi: ExtensionAPI) {
 			// A warm worker embeds a query in well under a second; a cold one needs seconds to load
 			// the model. Start it now, and let recall fall back to keywords rather than wait long.
 			void embedder?.embed(["omp-bots warm-up"], "query");
-			const index = new BrainIndex({ dbPath: path.join(id.stateDir, `${id.agentId}.sqlite`), embedder, queryEmbedMs: QUERY_EMBED_MS });
+			const rerank = id.brain.rerank ? rerankerFor(id.brain.rerank, ctx) : undefined;
+			const index = new BrainIndex({
+				dbPath: path.join(id.stateDir, `${id.agentId}.sqlite`),
+				embedder,
+				queryEmbedMs: QUERY_EMBED_MS,
+				...(rerank ? { rerank } : {}),
+				temporal: id.brain.temporal,
+			});
 			const projects: Record<string, { path: string; docs?: string[] }> = {};
 			for (const [pid, p] of Object.entries(id.agent.projects)) projects[pid] = { path: p.path, docs: p.docs };
 			const service = new ContextService({

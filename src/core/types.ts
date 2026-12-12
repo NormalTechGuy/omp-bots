@@ -35,7 +35,10 @@ export interface AgentConfig {
 	tern?: { label?: string; keys?: string[] };
 	context?: Partial<ContextSettings>;
 	observer?: Partial<ObserverSettings>;
-	brain?: Partial<BrainSettings>;
+	brain?: Partial<Omit<BrainSettings, "rerank">> & {
+		/** `true` for the defaults, settings to change some of them, `false` (default) for off. */
+		rerank?: boolean | Partial<RerankSettings>;
+	};
 }
 
 export interface ProjectConfig {
@@ -92,6 +95,34 @@ export interface BrainSettings {
 	recallBytes: number;
 	/** Byte budget of the fixed rules block. */
 	rulesBytes: number;
+	/**
+	 * Reorder the top of brain_search results with a local cross-encoder (hs-rerank-1) run in a
+	 * worker process that starts on the first search and exits when idle; false (default) = off.
+	 * Automatic recall never uses it.
+	 */
+	rerank: RerankSettings | false;
+	/**
+	 * Time-aware search: a query naming a period ("last week", "in March", "since May 20") also
+	 * finds what was said or written in that period and ranks it first (search and automatic recall).
+	 */
+	temporal: boolean;
+}
+
+export interface RerankSettings {
+	/** Model directory holding `onnx/model.onnx`, `tokenizer.json` and `config.json` (`~` allowed; default: `models/hs-rerank-1` in the installed application folder). */
+	modelDir: string;
+	/** Top search results the reranker reorders. */
+	candidates: number;
+	/** Longest wait for scores from a running worker before the results keep their usual order. */
+	timeoutMs: number;
+	/** Longest wait when the call has to start the worker (model load) first. */
+	coldTimeoutMs: number;
+	/** The worker exits after this many minutes without a search. */
+	idleMinutes: number;
+	/** CPU threads the worker uses. */
+	threads: number;
+	/** Longest query + document pair in tokens (longer pairs are cut). */
+	maxTokens: number;
 }
 
 export const DEFAULT_CONTEXT: ContextSettings = {
@@ -114,10 +145,22 @@ export const DEFAULT_OBSERVER: ObserverSettings = {
 	autoCommit: true,
 };
 
+/** Reranker defaults; the model directory defaults to the installed copy's (src/core/config.ts). */
+export const DEFAULT_RERANK: Omit<RerankSettings, "modelDir"> = {
+	candidates: 20,
+	timeoutMs: 2_000,
+	coldTimeoutMs: 6_000,
+	idleMinutes: 10,
+	threads: 4,
+	maxTokens: 512,
+};
+
 export const DEFAULT_BRAIN: BrainSettings = {
 	embedModel: "fast-bge-base-en-v1.5",
 	recallBytes: 2_400,
 	rulesBytes: 24_000,
+	rerank: false,
+	temporal: false,
 };
 
 /** The agent/project a running session belongs to, resolved by `src/core/config.ts`. */
@@ -387,6 +430,8 @@ export interface SearchQuery {
 	 * are not followed.
 	 */
 	auto?: boolean;
+	/** The query's time (ISO; default now): periods it names ("last week") are relative to it. */
+	now?: string;
 }
 
 /** What the brain needs from the library (implemented by `Library` in src/library/notes.ts). */
@@ -424,6 +469,28 @@ export interface Embedder {
 	/** Vectors in input order, or null when embeddings are unavailable right now. */
 	embed(texts: string[], role: "query" | "document"): Promise<Float32Array[] | null>;
 	close(): Promise<void>;
+}
+
+/** A cross-encoder scoring (query, document) pairs (src/brain/rerank.ts). */
+export interface Reranker {
+	readonly model: string;
+	/** False while a call would first have to start the model (cold); absent = always ready. */
+	readonly warm?: boolean;
+	/** Relevance probabilities in [0, 1], in input order; rejects when the model is unavailable. */
+	score(query: string, docs: string[]): Promise<number[]>;
+	close(): Promise<void>;
+}
+
+/** What one reranked search did (traced by the extension; the results themselves never say). */
+export interface RerankEvent {
+	/** Pairs scored. */
+	scored: number;
+	ms: number;
+	/** The call had to start the model first (longer timeout). */
+	cold: boolean;
+	/** Set when the reranker failed or timed out and the results kept their usual order. */
+	fallback?: "error" | "timeout";
+	error?: string;
 }
 
 // ---------------------------------------------------------------------------

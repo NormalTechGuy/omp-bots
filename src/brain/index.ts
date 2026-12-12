@@ -11,8 +11,21 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type Embedder, type Hit, MEMORY_KINDS, MEMORY_STATES, type SearchQuery, type Unit, type UnitDraft, type UnitSource } from "../core/types";
+import {
+	type Embedder,
+	type Hit,
+	MEMORY_KINDS,
+	MEMORY_STATES,
+	type Reranker,
+	type RerankEvent,
+	type SearchQuery,
+	type Unit,
+	type UnitDraft,
+	type UnitSource,
+} from "../core/types";
 import { wikiTarget } from "../library/frontmatter";
+import { scoreOrFallback } from "./rerank";
+import { loadWindowParser, proximityFactor, type TemporalCandidate, temporalEntries, type TimeWindow } from "./temporal";
 import { queryTerms, trigramMatch, wordsMatch } from "./tokenize";
 
 /**
@@ -293,6 +306,24 @@ function current(row: UnitRow, q: SearchQuery): boolean {
 	return row.kind !== "memory" || q.includeInactive === true || row.state === "active";
 }
 
+/** Reranked manual search (src/brain/rerank.ts). */
+export interface IndexRerank {
+	reranker: Reranker;
+	/** Top fused results scored. */
+	candidates: number;
+	/** Longest wait for scores from a warm reranker. */
+	timeoutMs: number;
+	/** Longest wait when the call has to start the model. */
+	coldTimeoutMs: number;
+	onEvent?(e: RerankEvent): void;
+}
+
+/** What a search may ask of its caller (ContextService), which can read unit text; the index stores none. */
+export interface SearchSource {
+	/** The reranker's document for each unit (title and the text around the query terms); undefined when its source is gone. */
+	rerankDocs?(units: Unit[]): Promise<(string | undefined)[]>;
+}
+
 /**
  * Persistent hybrid index over units. Writes are synchronous SQLite
  * transactions; embeddings are computed in the background (a queue drained
@@ -309,6 +340,9 @@ export class BrainIndex {
 	readonly #embedder: Embedder | null;
 	readonly #queryEmbedMs: number;
 	readonly #minSimilarity: number;
+	readonly #rerank: IndexRerank | undefined;
+	/** Time-aware search; `utcOffsetMinutes` fixes the owner's clock (default: this host's). */
+	readonly #temporal: { utcOffsetMinutes?: number } | undefined;
 	readonly #queue = new Map<number, EmbedJob>();
 	#draining: Promise<void> | undefined;
 	#embedFailedAt = 0;
@@ -319,9 +353,18 @@ export class BrainIndex {
 	 * Open or create the index at `dbPath` (file mode 0600, WAL). An index
 	 * written with another schema version is dropped and rebuilt empty.
 	 * `queryEmbedMs` bounds the wait for the query vector (default 4 s);
-	 * `minSimilarity`: vector candidates at or below this cosine are ignored (default 0.4).
+	 * `minSimilarity`: vector candidates at or below this cosine are ignored (default 0.4);
+	 * `rerank`: reorder the head of manual searches (off when absent);
+	 * `temporal`: time-aware search (off when absent or false).
 	 */
-	constructor(opts: { dbPath: string; embedder?: Embedder | null; queryEmbedMs?: number; minSimilarity?: number }) {
+	constructor(opts: {
+		dbPath: string;
+		embedder?: Embedder | null;
+		queryEmbedMs?: number;
+		minSimilarity?: number;
+		rerank?: IndexRerank;
+		temporal?: boolean | { utcOffsetMinutes?: number };
+	}) {
 		fs.mkdirSync(path.dirname(opts.dbPath), { recursive: true, mode: 0o700 });
 		fs.closeSync(fs.openSync(opts.dbPath, "a", 0o600));
 		fs.chmodSync(opts.dbPath, 0o600);
@@ -329,6 +372,8 @@ export class BrainIndex {
 		this.#embedder = opts.embedder ?? null;
 		this.#queryEmbedMs = opts.queryEmbedMs ?? DEFAULT_QUERY_EMBED_MS;
 		this.#minSimilarity = opts.minSimilarity ?? DEFAULT_MIN_SIMILARITY;
+		this.#rerank = opts.rerank;
+		this.#temporal = opts.temporal === true ? {} : opts.temporal || undefined;
 		this.#db.run("PRAGMA journal_mode = WAL");
 		this.#db.run("PRAGMA synchronous = NORMAL");
 		this.#db.run("PRAGMA busy_timeout = 5000");
@@ -620,8 +665,18 @@ export class BrainIndex {
 	 * strong (see #autoRelevance); its score is that relevance times its origin's
 	 * weight (autoWeight), so the result may be empty, and links are not followed
 	 * (a superseded memory still stands in for its successor).
+	 *
+	 * With `rerank` (manual search only, and when `src.rerankDocs` gives the
+	 * documents) the top `candidates` results are scored by the reranker before
+	 * links are followed: score 1 + p, ordered by p; the rest keep their fused
+	 * score (< 1). A reranker that fails or misses its timeout changes nothing.
+	 *
+	 * With `temporal`, a query naming a period ("last week") adds one more list:
+	 * units dated inside it (see #temporalList); in automatic recall they must
+	 * still pass its gate. Every result's score is then scaled by its date's
+	 * closeness to the period (×0.9 to ×1.1; undated units ×1).
 	 */
-	async search(q: SearchQuery): Promise<Hit[]> {
+	async search(q: SearchQuery, src: SearchSource = {}): Promise<Hit[]> {
 		if (this.#closed) return [];
 		const limit = Math.max(1, Math.floor(q.limit ?? DEFAULT_LIMIT));
 		const depth = Math.max(50, limit * 4);
@@ -631,9 +686,18 @@ export class BrainIndex {
 		if (wm) lists.push({ via: "keyword", rowids: this.#ftsList("fts_words", wm, q, depth) });
 		const tm = trigramMatch(idents);
 		if (tm) lists.push({ via: "keyword", rowids: this.#ftsList("fts_tri", tm, q, depth) });
-		const vec = await this.#vectorList(q, depth);
+		let window: TimeWindow | undefined;
+		if (this.#temporal) {
+			const parse = await loadWindowParser();
+			window = parse?.(q.text, q.now === undefined ? Date.now() : Date.parse(q.now), this.#temporal.utcOffsetMinutes);
+		}
+		const vec = await this.#vectorList(q, depth, window !== undefined);
 		if (this.#closed) return [];
 		if (vec.rowids.length) lists.push({ via: "vector", rowids: vec.rowids });
+		if (window && vec.query) {
+			const rowids = this.#temporalList(q, vec.query, window);
+			if (rowids.length) lists.push({ via: "vector", rowids });
+		}
 
 		const fused = new Map<number, { score: number; via: Set<Via> }>();
 		for (const list of lists) {
@@ -680,6 +744,11 @@ export class BrainIndex {
 				for (const next of this.#successors(s.row.rowid)) if (eligible(next, q) && current(next, q)) add(next, s.score, ["link"]);
 			}
 		}
+		const rr = this.#rerank;
+		if (rr && !q.auto && src.rerankDocs) {
+			await this.#rerankHead(q.text, rr, results, src.rerankDocs);
+			if (this.#closed) return [];
+		}
 		if (q.expand !== false && !q.auto) {
 			const top = [...results.values()].sort(byScoreThenId).slice(0, limit);
 			for (const r of top) {
@@ -687,6 +756,12 @@ export class BrainIndex {
 					const n = rowid === r.row.rowid ? undefined : this.#row(rowid);
 					if (n && eligible(n, q) && visible(n) && current(n, q)) add(n, r.score * LINK_DAMP, ["link"]);
 				}
+			}
+		}
+		if (window) {
+			for (const r of results.values()) {
+				const when = r.row.ts === null ? Number.NaN : Date.parse(r.row.ts);
+				r.score *= proximityFactor(Number.isFinite(when) ? when : undefined, window);
 			}
 		}
 		// One result per message: a copy ranks where its best copy ranks and is shown as the
@@ -706,6 +781,45 @@ export class BrainIndex {
 			if (own && r.row.id.startsWith(own)) first.row = r.row;
 		}
 		return out.slice(0, limit).map(r => ({ unit: this.#toUnit(r.row), score: r.score, via: VIA_ORDER.filter(v => r.via.has(v)) }));
+	}
+
+	/**
+	 * Reranked head: the top `rr.candidates` results (score order) get score
+	 * 1 + p, the reranker's probability; the rest keep their fused score (< 1).
+	 * Unchanged when the reranker fails or times out. A unit whose source is
+	 * gone is scored on its title (the bundle drops it anyway).
+	 */
+	async #rerankHead(query: string, rr: IndexRerank, results: Map<number, Scored>, docsOf: NonNullable<SearchSource["rerankDocs"]>): Promise<void> {
+		const head = [...results.values()].sort(byScoreThenId).slice(0, Math.max(0, Math.floor(rr.candidates)));
+		if (head.length === 0) return;
+		const docs = await docsOf(head.map(r => this.#toUnit(r.row)));
+		const probs = await scoreOrFallback(rr, query, head.map((r, i) => docs[i] ?? r.row.title));
+		if (probs) head.forEach((r, i) => (r.score = 1 + (probs[i] as number)));
+	}
+
+	/**
+	 * Units dated inside `window` (eligible ones), ranked by temporalEntries:
+	 * cosine against the query vector at least TEMPORAL_MIN_COS (below the
+	 * vector list's floor, on purpose), pool 60, 10 entry points spread over 8
+	 * time buckets of the window.
+	 */
+	#temporalList(q: SearchQuery, query: Float32Array, window: TimeWindow): number[] {
+		const model = this.#embedder?.model;
+		if (!model) return [];
+		const vectors = this.#vectorCache(model);
+		const rows = this.#db
+			.query<UnitRow, [string, string]>("SELECT * FROM units WHERE ts IS NOT NULL AND julianday(ts) >= julianday(?) - 1 AND julianday(ts) <= julianday(?) + 1")
+			.all(new Date(window.startMs).toISOString(), new Date(window.endMs).toISOString());
+		const candidates: TemporalCandidate[] = [];
+		for (const row of rows) {
+			const whenMs = Date.parse(row.ts as string);
+			const v = vectors.get(row.rowid);
+			if (!v || v.length !== query.length || !Number.isFinite(whenMs) || !eligible(row, q)) continue;
+			let cos = 0;
+			for (let i = 0; i < v.length; i++) cos += (v[i] as number) * (query[i] as number);
+			candidates.push({ key: row.rowid, id: row.id, whenMs, cos });
+		}
+		return temporalEntries(candidates, window).map(c => c.key);
 	}
 
 	/**
@@ -764,10 +878,10 @@ export class BrainIndex {
 
 	/**
 	 * Eligible units above the similarity floor, most similar first (at most
-	 * `depth`, ties completed), and for automatic recall (`q.auto`) the cosine of
-	 * every unit above the floor.
+	 * `depth`, ties completed), for automatic recall (`q.auto`) the cosine of
+	 * every unit above the floor, and with `withQuery` the normalized query vector.
 	 */
-	async #vectorList(q: SearchQuery, depth: number): Promise<{ rowids: number[]; cosine?: Map<number, number> }> {
+	async #vectorList(q: SearchQuery, depth: number, withQuery: boolean): Promise<{ rowids: number[]; cosine?: Map<number, number>; query?: Float32Array }> {
 		const embedder = this.#embedder;
 		if (!embedder || !q.text.trim()) return { rowids: [] };
 		const { promise: timeout, resolve } = Promise.withResolvers<null>();
@@ -797,7 +911,11 @@ export class BrainIndex {
 			if (row && eligible(row, q)) picked.push({ rowid, id: row.id, score });
 		}
 		picked.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-		return { rowids: picked.slice(0, depth).map(p => p.rowid), ...(q.auto ? { cosine: new Map(scored) } : {}) };
+		return {
+			rowids: picked.slice(0, depth).map(p => p.rowid),
+			...(q.auto ? { cosine: new Map(scored) } : {}),
+			...(withQuery ? { query: qv } : {}),
+		};
 	}
 
 	/**
@@ -993,5 +1111,6 @@ export class BrainIndex {
 		this.#queue.clear();
 		this.#db.close();
 		void this.#embedder?.close();
+		void this.#rerank?.reranker.close();
 	}
 }

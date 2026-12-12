@@ -21,6 +21,7 @@ import {
 	sessionUnits,
 } from "./adapters";
 import { type BrainIndex, unitHash } from "./index";
+import { PAIR_EXCERPT_CHARS } from "./rerank";
 import { queryTerms } from "./tokenize";
 
 const DEFAULT_LIMIT = 12;
@@ -435,9 +436,23 @@ export class ContextService {
 		const project = q.project ?? this.#currentProject;
 		if (project !== undefined) query.project = project;
 		const limit = Math.max(1, Math.floor(q.limit ?? DEFAULT_LIMIT));
-		const hits = await this.#index.search({ ...query, limit: limit + SPARE_HITS });
 		const { words, idents } = queryTerms(q.text);
 		const terms = [...idents, ...words];
+		const hits = await this.#index.search(
+			{ ...query, limit: limit + SPARE_HITS },
+			{
+				// Reranker documents, read now without re-indexing (the bundle loop below re-indexes what changed).
+				rerankDocs: async units => {
+					const read = new Map<string, Fresh[]>();
+					const docs: (string | undefined)[] = [];
+					for (const unit of units) {
+						const d = (await this.#reread(unit, read, false))?.draft;
+						docs.push(d && `${d.title}\n${excerpt(d.text, terms, PAIR_EXCERPT_CHARS)}`);
+					}
+					return docs;
+				},
+			},
+		);
 		const cache = new Map<string, Fresh[]>();
 		const items: BundleItem[] = [];
 		for (const hit of hits) {
