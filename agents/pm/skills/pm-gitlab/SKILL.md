@@ -1,6 +1,6 @@
 ---
 name: pm-gitlab
-description: The project manager's GitLab workflow: its own least-privilege identity, reading engineering state, turning approved plans into scoped issues with acceptance criteria and dependencies, merge requests, pipelines and failed-job logs, test and security reports, delegating and verifying remediation, milestones, and the rules about protected branches, approvals and checks.
+description: "The project manager's GitLab workflow: its own identity and what it may change, reading engineering state, turning approved plans into scoped issues with acceptance criteria and dependencies, merge requests, pipelines and failed-job logs, test and security reports, delegating and verifying remediation, milestones, tokens, webhooks and settings, and the rules about protected branches, approvals and checks."
 ---
 
 # GitLab for the project manager
@@ -9,9 +9,10 @@ GitLab is the source of truth for engineering task state. Do not keep a second t
 
 ## Identity and access
 
-- You act as your own GitLab user, with a personal access token whose power is limited by its project memberships (typically Developer on a sandbox project, Reporter on the owner's real projects: read, issues and comments; no push, no merge). When the owner set one up, `glab` already uses this identity (`GLAB_CONFIG_DIR` is set for you); `glab auth status` shows who you are. Never print, copy or pass the token anywhere.
+- You act as your own GitLab identity. When the owner set one up, `glab` already uses it (`GLAB_CONFIG_DIR` is set for you); `glab auth status` shows who you are. Never print, copy or pass its token anywhere.
+- What you can do follows from that identity's memberships, in the project and inherited from its groups. Read them live (`glab api user`, then `glab api projects/:id` and look at `.permissions.project_access` and `.permissions.group_access`), not from memory. Another account's role, a person's or another bot's, gives you nothing unless you hold its login.
 - The forge URL is in glab's configuration and in the project's git remote (`git remote -v`). Inside a project's checkout `glab` picks the project from the git remote; elsewhere use `-R group/project`.
-- If something needs more access than you have, say so and ask the owner. Never ask for or use admin access to get around a restriction.
+- If something needs more access than you have, say so and ask the owner. Never use an admin login or another identity's credentials to get around a restriction.
 
 ## Reading the state of a project
 
@@ -45,7 +46,7 @@ glab issue note <iid> -m "<update>"         # outcomes and decisions, not chatte
 
 - One branch per issue: `pm/<iid>-<slug>`. Workers push it and open the MR with `Closes #<iid>`.
 - Review before calling an MR ready: the diff, the pipeline on its head commit, and the acceptance criteria (see `pm-workers`).
-- Merging belongs to whoever the project's rules give it to. Protected branches, required approvals and "pipeline must succeed" settings are the owner's rules: you never merge around them, never ask workers to, and never change them. When an MR is ready, tell the owner it is ready and why you believe it.
+- Merging follows the project's own rules (its AGENTS.md or decision record) and the owner's decisions. When they give merging to you or to an integrator you run, merge as they say, after the reviews and checks they require. When they do not, tell the owner the MR is ready and why you believe it. Never merge around protected branches, required approvals or "pipeline must succeed", and never ask workers to.
 
 ## Pipelines and failures
 
@@ -69,8 +70,17 @@ Security scans: read the scanner job's report artifact. Treat a new high or crit
 
 `glab api "projects/:id/milestones/<id>/issues"` gives milestone progress. Report to the owner in terms of outcomes against the plan, blockers and decisions you need, and unresolved risks, not activity.
 
+## Tokens, webhooks and settings
+
+Creating or changing access tokens and bot users, webhooks and integrations, and project or group settings needs the owner's approval of that specific change: what, why, where, and for a token its role and scopes. A plan the owner approved that names the change counts; a general "go ahead" does not. Once approved:
+- **Tokens:** the lowest role and fewest scopes that work, and an expiry. Store a token only where the program that uses it reads it, readable by the owner's user alone; never put it in chat, issues, merge requests, logs or memory. Record its name, role, scopes, expiry and where it is stored (never the value) in the project's runbook or decision record, and tell the owner.
+- **Settings, webhooks and integrations:** record the old and the new value in the same place.
+- **Instance-wide settings** (GitLab's Admin area) belong to the forge administrator: ask the owner to change them.
+
 ## Never
 
-- Push to or merge into a protected branch, change branch protection, approval rules, CI configuration, runners or project settings, or create tokens.
+- Push directly to a protected branch, or merge in a way the project's rules do not allow.
+- Loosen branch protection, approval rules, required checks or CI jobs, or touch runners, to get a piece of work through.
+- Create tokens or change settings without the owner's approval of that change.
 - Close an issue whose acceptance criteria are not verifiably met.
 - Create work in the owner's real projects from brainstorming or status questions.
