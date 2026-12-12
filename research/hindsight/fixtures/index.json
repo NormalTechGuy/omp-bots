@@ -1,0 +1,150 @@
+{
+ "generator": "research/hindsight/fixtures/build.ts",
+ "design": "v2 §4.7",
+ "files": [
+  {
+   "file": "s-auth.dev.1.json",
+   "family": "s-auth",
+   "split": "dev",
+   "part": 1,
+   "cases": 11,
+   "queries": 24,
+   "sha256": "f6fad75a5e25e22d5b849ccf0d4d87475800472fe584b3eb2a03806c41fcf90d"
+  },
+  {
+   "file": "s-auth.test.1.json",
+   "family": "s-auth",
+   "split": "test",
+   "part": 1,
+   "cases": 15,
+   "queries": 30,
+   "sha256": "8b4ec751108ec372e0c9732b598780c49c1cadb0e31bd9d452d0426cc04eb691"
+  },
+  {
+   "file": "s-auth.test.2.json",
+   "family": "s-auth",
+   "split": "test",
+   "part": 2,
+   "cases": 13,
+   "queries": 34,
+   "sha256": "e777a4c0441c24a64a6acc238296809c3b6ced7e6f1852e464d67b2396f23276"
+  },
+  {
+   "file": "s-auth.test.3.json",
+   "family": "s-auth",
+   "split": "test",
+   "part": 3,
+   "cases": 12,
+   "queries": 24,
+   "sha256": "f763d50eb523b80eb32b157925412e2641fa4d88fcd5eb74df85384a872f5b11"
+  },
+  {
+   "file": "s-iso.dev.1.json",
+   "family": "s-iso",
+   "split": "dev",
+   "part": 1,
+   "cases": 4,
+   "queries": 25,
+   "sha256": "8c3333a3e43db3ca1d4d6dac08d389cf16eb251d152a1cb322f79043108a9579"
+  },
+  {
+   "file": "s-iso.test.1.json",
+   "family": "s-iso",
+   "split": "test",
+   "part": 1,
+   "cases": 13,
+   "queries": 78,
+   "sha256": "693d01c96c672ce265392d448c2512a47f362cf63c4cf6950f426f93e5f705cc"
+  },
+  {
+   "file": "s-iso.test.2.json",
+   "family": "s-iso",
+   "split": "test",
+   "part": 2,
+   "cases": 7,
+   "queries": 46,
+   "sha256": "7ee04d5bca64af7a01750e5ad07c616f4b03794e83d7c9b3177f642bada1fc5e"
+  },
+  {
+   "file": "s-rec.dev.1.json",
+   "family": "s-rec",
+   "split": "dev",
+   "part": 1,
+   "cases": 4,
+   "queries": 4,
+   "sha256": "2faaa937c6fc2eda24d687ca91424db75e9923c2b9c8cff92b5bc6026b37594b"
+  },
+  {
+   "file": "s-rec.test.1.json",
+   "family": "s-rec",
+   "split": "test",
+   "part": 1,
+   "cases": 16,
+   "queries": 16,
+   "sha256": "c0b953754e892fb97301d37f14fc0aa7fc956376144234fb409c55f15c9f6074"
+  },
+  {
+   "file": "s-sup.dev.1.json",
+   "family": "s-sup",
+   "split": "dev",
+   "part": 1,
+   "cases": 4,
+   "queries": 12,
+   "sha256": "5c16b734836d7ebe9493692dd5b603ed7cae540e6c71db1bf6482726c1348e60"
+  },
+  {
+   "file": "s-sup.test.1.json",
+   "family": "s-sup",
+   "split": "test",
+   "part": 1,
+   "cases": 15,
+   "queries": 45,
+   "sha256": "d9da17af4c67bf28cc61482f7725d51bc321ea53cabf88c3e935e10c3d174c6e"
+  },
+  {
+   "file": "s-sup.test.2.json",
+   "family": "s-sup",
+   "split": "test",
+   "part": 2,
+   "cases": 5,
+   "queries": 15,
+   "sha256": "99f20e7491d215bd3e820227bb96ff97cf32d5c46e0202d6ef1664483782f134"
+  },
+  {
+   "file": "s-time.dev.1.json",
+   "family": "s-time",
+   "split": "dev",
+   "part": 1,
+   "cases": 8,
+   "queries": 40,
+   "sha256": "1845d0ac626e8390808425d1de985229335ac5bd730c231213d734f8751613c2"
+  },
+  {
+   "file": "s-time.test.1.json",
+   "family": "s-time",
+   "split": "test",
+   "part": 1,
+   "cases": 14,
+   "queries": 70,
+   "sha256": "ebc5ac5ed30b4bfafea8df2f317f400e7b61395ce84f950e457b298e28470070"
+  },
+  {
+   "file": "s-time.test.2.json",
+   "family": "s-time",
+   "split": "test",
+   "part": 2,
+   "cases": 14,
+   "queries": 70,
+   "sha256": "aa4608744adfae1e9cf23a6be0a30d4d8b8cf6ab6954923ceafc00eb4e35b225"
+  },
+  {
+   "file": "s-time.test.3.json",
+   "family": "s-time",
+   "split": "test",
+   "part": 3,
+   "cases": 12,
+   "queries": 60,
+   "sha256": "12a0c0640997a8dd3d47c51e06a05b6ca096df394b4760b0dfbc30a46caf2e15"
+  }
+ ]
+}
