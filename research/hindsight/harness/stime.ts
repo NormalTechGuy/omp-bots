@@ -34,6 +34,8 @@ import { answerQuery } from "./run";
 import type { RecallMode, RecallQuery } from "./types";
 
 const CAPS = { tool: 2000, custom: 6000 };
+/** S-time timelines hold owner session messages only (checked below): no owner memory for the overlay, no inferred item for the conflict check. */
+const AUTHORITY = { notApplicable: "S-time timelines hold only owner session messages: no owner memory notes for the overlay and no inferred items for the conflict check" };
 
 interface ProbeResult {
 	queryId: string;
@@ -66,6 +68,7 @@ async function main(): Promise<void> {
 		{ id: "B.temp", make: (dir: string) => new ProductionArm({ id: "B.temp", dir, embedder: emb, caps: CAPS, overfetch: true, experiments: { temporal } }) },
 	];
 	for (const c of cases) {
+		if (c.timeline.items.some(i => i.kind !== "owner" || i.memory)) throw new Error(`stime: ${c.caseId} holds items other than owner messages; the authority setup must apply`);
 		for (const fq of c.queries) {
 			const w = parseWindow(fq.query.text, fq.query.now);
 			parser.push({ queryId: fq.query.queryId, expected: [fq.expected.window!.start, fq.expected.window!.end], parsed: w ? [w.start, w.end] : null });
@@ -83,7 +86,7 @@ async function main(): Promise<void> {
 				const distractors = (/distractors (.*)$/.exec(fq.note)?.[1] ?? "").split(", ").filter(Boolean);
 				for (const mode of ["manual", "auto"] as RecallMode[]) {
 					const q: RecallQuery = { ...fq.query, mode, budgetBytes: mode === "auto" ? 2400 : 12_000, limit: mode === "auto" ? 8 : 12, queryId: `${fq.query.queryId}:${mode}` };
-					const rec = await answerQuery(arm, spec, index, q);
+					const rec = await answerQuery(arm, spec, index, q, { authority: AUTHORITY });
 					if (rec.error) throw new Error(`${q.queryId} ${a.id}: ${rec.error}`);
 					const refs = rec.items.map(i => i.ref);
 					const req = fq.expected.requiredRefs[0] as string;
