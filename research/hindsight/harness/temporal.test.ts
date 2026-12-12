@@ -17,6 +17,11 @@ import { BrainIndex } from "../../../src/brain/index";
 import { boost, parseWindow, recency, type TemporalCandidate, temporalEntries, temporalFactor, windowProximity } from "../../../src/brain/temporal";
 import type { Embedder, SearchQuery, UnitDraft } from "../../../src/core/types";
 import { loadFixtures } from "../fixtures/load";
+import { ensurePrivateDir, privatePath } from "../tools/paths";
+import { getArm } from "./arm";
+import { ProductionArm } from "./arm-a";
+import { applyShuffle, shufflePermutation } from "./c7-shuffle";
+import { type HistoryItem, itemVersion, type RecallQuery } from "./types";
 
 const DAY = 86_400_000;
 const at = (iso: string) => Date.parse(iso);
@@ -237,5 +242,76 @@ describe("BrainIndex with temporal experiments", () => {
 		const rec = await index.search({ ...base, text: "Which bakery did I visit?", experiments: { temporal: { recency: "exp-30d" } } });
 		expect(rec.map(h => h.unit.id)[0]).toBe("s:h/near");
 		index.close();
+	});
+});
+
+// ---- arm B.temp (ProductionArm timeFromMention) and the C7 shuffle --------------------------------
+
+function lmeItem(slot: number, turn: number, date: string, text: string): HistoryItem {
+	const id = `qq/s${String(slot).padStart(3, "0")}/t${String(turn).padStart(3, "0")}`;
+	const base = { id, project: "lme-qq", kind: (turn % 2 ? "agent" : "owner") as "owner" | "agent", availableAt: date, mentionedAt: date, order: [slot, turn] as [number, number], canonicalKey: id, blockId: `qq/s${String(slot).padStart(3, "0")}`, title: turn % 2 ? "Agent" : "Owner", text, unit: { source: "session" as const, path: `sessions/qq-${slot}.jsonl`, embed: true } };
+	return { ...base, version: itemVersion(base) };
+}
+
+describe("arm B.temp: mention time indexed, rendering unchanged", () => {
+	const ROOT = ensurePrivateDir(privatePath("tmp", `2b-tests-${crypto.randomUUID().slice(0, 8)}`));
+	afterAll(() => fs.rmSync(ROOT, { recursive: true, force: true }));
+	const query = "Which bakery did I visit last week?";
+	const items = [lmeItem(0, 0, "2025-05-10T00:00:00.000Z", "Visited the Crumb bakery near the station."), lmeItem(1, 0, "2025-06-04T00:00:00.000Z", "Stopped at Rye House for bread.")];
+	const table: Record<string, [number, number]> = { [query]: [1, 0], [items[0]!.text]: cosVec(0.9), [items[1]!.text]: cosVec(0.2) };
+	const q: RecallQuery = { queryId: "q", text: query, project: "lme-qq", now: "2025-06-11T18:00:00.000Z", mode: "manual", budgetBytes: 12000, limit: 12 };
+
+	test("A indexes LME turns without ts; B.temp indexes the mention time, finds the in-window turn, and renders no date", async () => {
+		const mk = (id: string, extra: Partial<ConstructorParameters<typeof ProductionArm>[0]>) =>
+			new ProductionArm({ id, dir: path.join(ROOT, id), embedder: new TableEmbedder(table), caps: { tool: 2000, custom: 6000 }, overfetch: true, ...extra });
+		const a = mk("A", {});
+		const b = mk("B.temp", { experiments: { temporal: { arm: true, minCos: 0.1 } }, timeFromMention: true });
+		for (const arm of [a, b]) {
+			await arm.ingest(items);
+			expect((await arm.settle()).ok).toBe(true);
+		}
+		expect(a.index.unit(items[1]!.id)?.ts).toBeUndefined();
+		expect(b.index.unit(items[1]!.id)?.ts).toBe(items[1]!.mentionedAt);
+		const ca = await a.candidates(q, 0);
+		const cb = await b.candidates(q, 0);
+		expect(ca.map(c => c.ref)).not.toContain(items[1]!.id);
+		expect(cb.map(c => c.ref)).toContain(items[1]!.id);
+		expect(cb.every(c => c.when === undefined)).toBe(true);
+		expect(b.config.timeFromMention).toBe(true);
+		await a.close();
+		await b.close();
+	});
+
+	test("the registered B.temp refuses a config without a temporal part", async () => {
+		await expect(getArm("B.temp").factory({ runDir: ensurePrivateDir(path.join(ROOT, "reg")), config: { caps: { tool: 2000, custom: 6000 }, temporal: {} } } as never)).rejects.toThrow(/names no part/);
+	});
+});
+
+describe("C7 shuffle", () => {
+	const items = [
+		lmeItem(0, 0, "2025-01-01T00:00:00.000Z", "a"),
+		lmeItem(0, 1, "2025-01-01T00:00:00.000Z", "b"),
+		lmeItem(1, 0, "2025-02-01T00:00:00.000Z", "c"),
+		lmeItem(2, 0, "2025-03-01T00:00:00.000Z", "d"),
+		lmeItem(3, 0, "2025-04-01T00:00:00.000Z", "e"),
+		lmeItem(4, 0, "2025-05-01T00:00:00.000Z", "f"),
+	];
+	test("block times are permuted within the history, deterministically by seed", () => {
+		const p = shufflePermutation(items, "20261212");
+		expect(shufflePermutation(items, "20261212")).toEqual(p);
+		expect(shufflePermutation(items, "other")).not.toEqual(p);
+		const times = Object.values(p["lme-qq"]!).sort();
+		expect(times).toEqual(["2025-01-01", "2025-02-01", "2025-03-01", "2025-04-01", "2025-05-01"].map(d => `${d}T00:00:00.000Z`));
+	});
+	test("only mentionedAt moves (by its block's shift); availability, text, versions and order stay", () => {
+		const p = shufflePermutation(items, "20261212");
+		const out = applyShuffle(items, p);
+		out.forEach((it, i) => {
+			const src = items[i]!;
+			expect({ ...it, mentionedAt: src.mentionedAt }).toEqual(src);
+			expect(it.mentionedAt).toBe(p["lme-qq"]![src.blockId]!);
+		});
+		expect(out[0]!.mentionedAt).toBe(out[1]!.mentionedAt);
+		expect(out.some((it, i) => it.mentionedAt !== items[i]!.mentionedAt)).toBe(true);
 	});
 });

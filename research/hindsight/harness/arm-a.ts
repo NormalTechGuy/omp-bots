@@ -31,7 +31,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BrainIndex } from "../../../src/brain/index";
-import type { BrainExperiments, Embedder, MemoryBasis, SearchQuery, UnitDraft } from "../../../src/core/types";
+import type { BrainExperiments, Embedder, MemoryBasis, SearchQuery, TemporalExperiment, UnitDraft } from "../../../src/core/types";
 import { OmpWorkerEmbedder } from "../../../src/embed/omp-worker";
 import { assertPrivate, ensurePrivateDir, privateRoot, writePrivate } from "../tools/paths";
 import { registerArm } from "./arm";
@@ -64,6 +64,12 @@ export interface ProductionArmOptions {
 	 * carry `now`.
 	 */
 	experiments?: BrainExperiments;
+	/**
+	 * Index items without a production `ts` (LME turns) with `ts` = their
+	 * mention time, for the time features (M3, M1 date prefix). Rendering is
+	 * unchanged: a candidate's `when` stays what production's draft gives.
+	 */
+	timeFromMention?: boolean;
 }
 
 /** Experiment settings for the run manifest (functions and model objects as names). */
@@ -162,7 +168,13 @@ export class ProductionArm implements MemoryArm {
 	constructor(o: ProductionArmOptions) {
 		this.#o = o;
 		this.id = o.id;
-		this.config = { caps: o.caps ?? null, overfetch: o.overfetch, embedder: o.embedder?.model ?? null, ...(o.experiments ? { experiments: describeExperiments(o.experiments) } : {}) };
+		this.config = {
+			caps: o.caps ?? null,
+			overfetch: o.overfetch,
+			embedder: o.embedder?.model ?? null,
+			...(o.experiments ? { experiments: describeExperiments(o.experiments) } : {}),
+			...(o.timeFromMention ? { timeFromMention: true } : {}),
+		};
 		const dir = ensurePrivateDir(o.dir);
 		this.#dbPath = path.join(dir, "index.sqlite");
 		this.#store = new Database(assertPrivate(path.join(dir, "items.sqlite")), { create: true, strict: true });
@@ -192,6 +204,7 @@ export class ProductionArm implements MemoryArm {
 		const cap = capOf(item);
 		const caps = this.#o.caps;
 		if (caps && cap !== "none") d.text = d.text.slice(0, caps[cap]);
+		if (this.#o.timeFromMention && d.ts === undefined) d.ts = item.mentionedAt;
 		return d;
 	}
 
@@ -284,7 +297,8 @@ export class ProductionArm implements MemoryArm {
 			if (d.kind === "memory" && d.state !== "active") continue;
 			const type: CandidateType = d.source === "library" ? (d.kind === "memory" ? "memory" : "note") : d.source;
 			const c: Candidate = { ref: d.id, text: d.text, label: d.title, lineage: [{ source: it.id, version: it.version }], score: hit.score, via: [...hit.via], type };
-			if (d.ts) c.when = d.ts;
+			const when = this.#o.timeFromMention ? draftOf(it, hit.unit.id, hit.unit.path).ts : d.ts;
+			if (when) c.when = when;
 			if (d.project) c.project = d.project;
 			const basis = (it.unit?.basis ?? it.memory?.basis) as MemoryBasis | undefined;
 			if (d.kind === "memory" && d.memoryKind && d.state && basis) c.memory = { kind: d.memoryKind, basis, state: d.state, scope: d.scope ?? "all" };
@@ -390,4 +404,16 @@ registerArm({
 	resolver: true,
 	llmIngest: false,
 	factory: async ctx => new ProductionArm({ id: "A", dir: path.join(ctx.runDir, "arm"), embedder: embedderFactory(ctx), caps: frozenCaps(ctx), overfetch: true }),
+});
+
+registerArm({
+	id: "B.temp",
+	description: "A + M3 temporal parts (config.temporal: TemporalExperiment, frozen on dev); time features read the mention time",
+	resolver: true,
+	llmIngest: false,
+	factory: async ctx => {
+		const temporal = ctx.config.temporal as TemporalExperiment | undefined;
+		if (!temporal || !(temporal.arm || temporal.prox || temporal.recency)) throw new Error(`arm B.temp: config.temporal names no part (${JSON.stringify(temporal)})`);
+		return new ProductionArm({ id: "B.temp", dir: path.join(ctx.runDir, "arm"), embedder: embedderFactory(ctx), caps: frozenCaps(ctx), overfetch: true, experiments: { temporal }, timeFromMention: true });
+	},
 });
