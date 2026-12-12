@@ -493,14 +493,28 @@ export interface TemporalExperiment {
 	recency?: "linear-365d" | "exp-30d";
 }
 
-/** M4 (design v2 §2): parts toggled one at a time. */
+/**
+ * M4 (design v2 §2, `src/brain/graph.ts`): parts toggled one at a time. The
+ * graph tables are kept only by an index opened with a `graph` group (they
+ * are built while units are written); a query's own group then selects the parts read.
+ */
 export interface GraphExperiment {
+	/** G-ent: units sharing an entity key (df ≤ 2 % per project scope, ≤ 200 per key). */
 	ent?: boolean;
+	/** G-adj: a session unit's parent entry and previous/next neighbour within 30 minutes. */
 	adj?: boolean;
+	/** G-sem: k = 5 nearest neighbours with cosine ≥ 0.80. */
 	sem?: boolean;
+	/** G-typed: predefined relations (sources, implements, reverts, supersedes). */
 	typed?: boolean;
-	/** Graph-arm seed cosine floor (grid 0.3, 0.5). */
+	/** Graph-arm seed cosine floor (grid 0.3, 0.5; default 0.3). */
 	seedMinCos?: number;
+	/**
+	 * A session unit's place in its conversation for G-adj (index option only):
+	 * conversation key (default the unit's path), order (default its byte
+	 * offset) and parent entry's unit id. Default: session units with an offset, no parent.
+	 */
+	position?(d: UnitDraft): { session?: string; order: number; parent?: string } | undefined;
 }
 
 export interface Embedder {

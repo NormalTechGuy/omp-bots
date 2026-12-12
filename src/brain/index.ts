@@ -14,6 +14,7 @@ import * as path from "node:path";
 import {
 	type BrainExperiments,
 	type Embedder,
+	type GraphExperiment,
 	type Hit,
 	MEMORY_KINDS,
 	MEMORY_STATES,
@@ -27,6 +28,7 @@ import { wikiTarget } from "../library/frontmatter";
 import { queryTerms, trigramMatch, wordsMatch } from "./tokenize";
 import { AUTO_CANDIDATES, AUTO_MIN_COSINE, AUTO_MIN_SHARE, pairDoc, scoreOrFallback } from "./rerank";
 import { parseWindow, type TemporalCandidate, temporalEntries, temporalFactor, type TimeWindow } from "./temporal";
+import { DEFAULT_SEED_MIN_COS, GraphStore, SEEDS } from "./graph";
 
 /**
  * Bump when the schema or what is indexed changes: an index with another
@@ -323,6 +325,8 @@ export class BrainIndex {
 	readonly #queryEmbedMs: number;
 	readonly #minSimilarity: number;
 	readonly #experiments: BrainExperiments | undefined;
+	/** M4 graph tables, kept only when the index was opened with `experiments.graph`. */
+	readonly #graph: GraphStore | undefined;
 	readonly #queue = new Map<number, EmbedJob>();
 	#draining: Promise<void> | undefined;
 	#embedFailedAt = 0;
@@ -350,6 +354,23 @@ export class BrainIndex {
 		this.#db.run("PRAGMA busy_timeout = 5000");
 		const version = this.#db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
 		if (version !== SCHEMA_VERSION) this.#rebuild();
+		const graph = opts.experiments?.graph;
+		if (graph) {
+			const host = {
+				vectors: () => (this.#embedder ? this.#vectorCache(this.#embedder.model) : new Map<number, Float32Array>()),
+				linkKey,
+				...(graph.position ? { position: graph.position } : {}),
+			};
+			let opened = GraphStore.open(this.#db, host);
+			// The tables are built only while units are written (the index keeps no text): units without them start over.
+			if (opened.created && this.#db.query("SELECT 1 FROM units LIMIT 1").get()) {
+				this.#rebuild();
+				opened = GraphStore.open(this.#db, host);
+			}
+			this.#graph = opened.store;
+		} else {
+			GraphStore.drop(this.#db);
+		}
 	}
 
 	#rebuild(): void {
@@ -439,6 +460,7 @@ export class BrainIndex {
 				);
 				this.#writeText(rowid, d, false);
 				this.#writeLinks(rowid, d, false);
+				this.#graph?.onUnit(d, true);
 				counts.added++;
 			} else {
 				rowid = row.rowid;
@@ -453,6 +475,7 @@ export class BrainIndex {
 						.run(...this.#rowValues(d, hash, meta), rowid);
 					if (row.hash !== hash) this.#writeText(rowid, d, true);
 					this.#writeLinks(rowid, d, true);
+					this.#graph?.onUnit(d, row.hash !== hash);
 					counts.updated++;
 				}
 			}
@@ -517,6 +540,7 @@ export class BrainIndex {
 		this.#db.query("DELETE FROM vectors WHERE rowid = ?").run(rowid);
 		this.#vectors?.byRowid.delete(rowid);
 		this.#queue.delete(rowid);
+		this.#graph?.onVectorDrop(rowid);
 	}
 
 	#remove(rowid: number): void {
@@ -525,6 +549,7 @@ export class BrainIndex {
 		this.#db.query("DELETE FROM links WHERE src_rowid = ?").run(rowid);
 		this.#db.query("DELETE FROM unit_keys WHERE unit_rowid = ?").run(rowid);
 		this.#dropVector(rowid);
+		this.#graph?.onRemove(rowid);
 		this.#db.query("DELETE FROM units WHERE rowid = ?").run(rowid);
 	}
 
@@ -581,6 +606,7 @@ export class BrainIndex {
 		const blob = new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
 		this.#db.query("INSERT OR REPLACE INTO vectors (rowid, model, dim, hash, vec) VALUES (?, ?, ?, ?, ?)").run(job.rowid, model, vec.length, job.hash, blob);
 		if (this.#vectors?.model === model) this.#vectors.byRowid.set(job.rowid, vec);
+		this.#graph?.onVector(job.rowid);
 	}
 
 	/** Resolves once every queued embedding is written (or dropped because the embedder is unavailable). */
@@ -651,6 +677,14 @@ export class BrainIndex {
 			const rowids = this.#temporalList(q, vec.query, window, temporal.minCos);
 			if (rowids.length) lists.push({ via: "vector", rowids });
 		}
+		const inView = this.#inViewKeys(q);
+		const visible = (row: UnitRow): boolean => {
+			const key = inView && messageKey(row);
+			return !key || !inView.has(key);
+		};
+		// M4 (research): units linked to the top vector hits; one more list (manual) or extra candidates for the gate (auto).
+		const graphRowids = ex?.graph && vec.query ? this.#graphList(q, ex.graph, vec.query, depth, visible) : [];
+		if (graphRowids.length && !q.auto) lists.push({ via: "link", rowids: graphRowids });
 
 		const fused = new Map<number, { score: number; via: Set<Via> }>();
 		for (const list of lists) {
@@ -661,11 +695,7 @@ export class BrainIndex {
 				fused.set(rowid, e);
 			});
 		}
-		const inView = this.#inViewKeys(q);
-		const visible = (row: UnitRow): boolean => {
-			const key = inView && messageKey(row);
-			return !key || !inView.has(key);
-		};
+		if (q.auto) for (const rowid of graphRowids) if (!fused.has(rowid)) fused.set(rowid, { score: 0, via: new Set<Via>(["link"]) });
 		// M2 (research) also needs every candidate's keyword share.
 		const shares = q.auto && ex?.rerank?.auto ? new Map<number, number>() : undefined;
 		const relevance = q.auto ? this.#autoRelevance(fused.keys(), words, idents, vec.cosine, shares) : undefined;
@@ -834,6 +864,40 @@ export class BrainIndex {
 			candidates.push({ key: row.rowid, id: row.id, whenMs, cos });
 		}
 		return temporalEntries(candidates, window, minCos).map(c => c.key);
+	}
+
+	/**
+	 * M4 graph arm: seeds = the SEEDS (20) units most similar to the query
+	 * with cosine ≥ `seedMinCos` (default 0.3) that are eligible and visible
+	 * (ties completed, then by id); candidates = units the graph tables link
+	 * them to (parts as `g` says), eligible and visible, best first. Empty
+	 * when the index keeps no graph tables.
+	 */
+	#graphList(q: SearchQuery, g: GraphExperiment, query: Float32Array, depth: number, visible: (row: UnitRow) => boolean): number[] {
+		const graph = this.#graph;
+		const model = this.#embedder?.model;
+		if (!graph || !model) return [];
+		const floor = g.seedMinCos ?? DEFAULT_SEED_MIN_COS;
+		const scored: [number, number][] = [];
+		for (const [rowid, v] of this.#vectorCache(model)) {
+			if (v.length !== query.length) continue;
+			let cos = 0;
+			for (let i = 0; i < v.length; i++) cos += (v[i] as number) * (query[i] as number);
+			if (cos >= floor) scored.push([rowid, cos]);
+		}
+		scored.sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+		const seeds: { id: string; cos: number }[] = [];
+		for (const [rowid, cos] of scored) {
+			if (seeds.length >= SEEDS && cos !== seeds[seeds.length - 1]?.cos) break;
+			const row = this.#row(rowid);
+			if (row && eligible(row, q) && visible(row)) seeds.push({ id: row.id, cos });
+		}
+		seeds.sort((a, b) => b.cos - a.cos || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+		const accept = (id: string): number | undefined => {
+			const row = this.#db.query<UnitRow, [string]>("SELECT * FROM units WHERE id = ?").get(id);
+			return row && eligible(row, q) && visible(row) ? row.rowid : undefined;
+		};
+		return graph.candidates(seeds.slice(0, SEEDS), g, q.project, accept, depth);
 	}
 
 	/**

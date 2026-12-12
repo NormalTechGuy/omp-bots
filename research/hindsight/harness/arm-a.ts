@@ -31,7 +31,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BrainIndex } from "../../../src/brain/index";
-import type { BrainExperiments, Embedder, MemoryBasis, SearchQuery, TemporalExperiment, UnitDraft } from "../../../src/core/types";
+import type { BrainExperiments, Embedder, GraphExperiment, MemoryBasis, SearchQuery, TemporalExperiment, UnitDraft } from "../../../src/core/types";
 import { OmpWorkerEmbedder } from "../../../src/embed/omp-worker";
 import { assertPrivate, ensurePrivateDir, privateRoot, writePrivate } from "../tools/paths";
 import { registerArm } from "./arm";
@@ -185,8 +185,25 @@ export class ProductionArm implements MemoryArm {
 	#open(): BrainIndex {
 		const ex = this.#o.experiments;
 		// The reranker reads the unit's indexed text (caps applied) from the live items, as the bundle does.
-		const experiments: BrainExperiments | undefined = ex?.rerank ? { ...ex, rerank: { ...ex.rerank, text: u => this.#unitText(u.id, u.path) } } : ex;
+		let experiments: BrainExperiments | undefined = ex?.rerank ? { ...ex, rerank: { ...ex.rerank, text: u => this.#unitText(u.id, u.path) } } : ex;
+		// G-adj places session units by their items (order keys, parent entry).
+		if (experiments?.graph && !experiments.graph.position) experiments = { ...experiments, graph: { ...experiments.graph, position: d => this.#position(d) } };
 		return new BrainIndex({ dbPath: this.#dbPath, embedder: keepOpen(this.#o.embedder), queryEmbedMs: this.#o.queryEmbedMs ?? 600_000, ...(experiments ? { experiments } : {}) });
+	}
+
+	/**
+	 * A session unit's place for G-adj: conversation = its file (default),
+	 * order = its item's order keys, parent = the parent entry in the same
+	 * file (a copy's parent is the parent's copy: copies keep entry ids).
+	 */
+	#position(d: UnitDraft): { order: number; parent?: string } | undefined {
+		const it = this.#live.get(d.id);
+		if (!it || d.source !== "session") return undefined;
+		const order = it.order[0] * 1e7 + it.order[1];
+		if (!it.parentId) return { order };
+		const own = /^s:[^/]+\//.exec(d.id)?.[0];
+		const parent = d.id !== it.id && own && it.parentId.startsWith("s:") ? own + it.parentId.replace(/^s:[^/]+\//, "") : it.parentId;
+		return { order, parent };
 	}
 
 	#unitText(id: string, unitPath: string): string | undefined {
@@ -415,5 +432,17 @@ registerArm({
 		const temporal = ctx.config.temporal as TemporalExperiment | undefined;
 		if (!temporal || !(temporal.arm || temporal.prox || temporal.recency)) throw new Error(`arm B.temp: config.temporal names no part (${JSON.stringify(temporal)})`);
 		return new ProductionArm({ id: "B.temp", dir: path.join(ctx.runDir, "arm"), embedder: embedderFactory(ctx), caps: frozenCaps(ctx), overfetch: true, experiments: { temporal }, timeFromMention: true });
+	},
+});
+
+registerArm({
+	id: "B.graph",
+	description: "A + M4 graph parts (config.graph: GraphExperiment parts and seedMinCos, frozen on dev); G-adj positions from the items",
+	resolver: true,
+	llmIngest: false,
+	factory: async ctx => {
+		const graph = ctx.config.graph as GraphExperiment | undefined;
+		if (!graph || !(graph.ent || graph.adj || graph.sem || graph.typed)) throw new Error(`arm B.graph: config.graph names no part (${JSON.stringify(graph)})`);
+		return new ProductionArm({ id: "B.graph", dir: path.join(ctx.runDir, "arm"), embedder: embedderFactory(ctx), caps: frozenCaps(ctx), overfetch: true, experiments: { graph } });
 	},
 });
