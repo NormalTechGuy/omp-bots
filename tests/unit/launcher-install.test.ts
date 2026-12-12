@@ -93,6 +93,64 @@ describe("install.sh --dry-run", () => {
 	});
 });
 
+describe("install.sh --dry-run: shared dependencies come from the valid agents only", () => {
+	/** A dry run with these agents' `brain` blocks (undefined = none); the home must stay untouched. */
+	function plan(brains: Record<string, unknown>, args: string[] = []) {
+		fx = makeFixture();
+		const agents: Record<string, unknown> = {};
+		for (const [id, brain] of Object.entries(brains)) agents[id] = { name: id, profile: `${id}-test`, projects: {}, ...(brain === undefined ? {} : { brain }) };
+		fs.writeFileSync(fx.config, JSON.stringify({ version: 1, library: fx.library, agents }));
+		const before = snapshot(fx.root);
+		const res = install(["--dry-run", "--no-tern", "--no-broker", ...args]);
+		expect(snapshot(fx.root)).toEqual(before);
+		return {
+			...res,
+			onnx: res.stdout.includes("dependencies (with the reranker's ONNX runtime)") && !res.stdout.includes("--omit optional"),
+			plain: res.stdout.includes("--omit optional"),
+			fetch: res.stdout.includes("fetch-reranker.sh"),
+			wrote: res.stdout.includes("application files"),
+		};
+	}
+
+	test("a valid agent's reranker is planned even when another agent's brain is malformed", () => {
+		const r = plan({ good: { rerank: true }, bad: "oops" }, ["--agent", "good"]);
+		expect([r.status, r.onnx, r.fetch]).toEqual([0, true, true]);
+		expect(r.stderr).toContain("agent 'bad': brain must be an object");
+	});
+
+	test("a skipped agent's reranker is not planned, with or without --agent", () => {
+		for (const args of [[], ["--agent", "good"]]) {
+			const r = plan({ good: {}, bad: { rerank: { maxTokens: 3 } } }, args);
+			expect([r.status, r.plain, r.onnx, r.fetch]).toEqual([0, true, false, false]);
+		}
+	});
+
+	test("valid agents that are not selected still count for the shared installation; --reranker asks for both", () => {
+		expect(plan({ good: {}, other: { rerank: true } }, ["--agent", "good"])).toMatchObject({ status: 0, onnx: true, fetch: true });
+		expect(plan({ good: {} }, ["--reranker"])).toMatchObject({ status: 0, onnx: true, fetch: true });
+		expect(plan({ good: { temporal: true } })).toMatchObject({ status: 0, plain: true, onnx: false, fetch: false });
+	});
+
+	test("an agent with its own model directory needs the runtime but not the managed model", () => {
+		expect(plan({ good: { rerank: { modelDir: "/models/hs" } } })).toMatchObject({ status: 0, onnx: true, fetch: false });
+	});
+
+	test("an unknown setting name is reported, not fatal to the others", () => {
+		const r = plan({ good: {}, bad: { rerank: { constructor: 2 } } });
+		expect([r.status, r.wrote, r.onnx]).toEqual([0, true, false]);
+		expect(r.stderr).toContain('agent \'bad\': brain.rerank has an unknown setting "constructor"');
+	});
+
+	test("nothing is written when no requested agent can be set up, or one named does not exist", () => {
+		const allBad = plan({ bad: { rerank: { maxTokens: 3 } }, worse: { temporal: "yes" } });
+		expect([allBad.status, allBad.wrote, allBad.onnx, allBad.fetch]).toEqual([1, false, false, false]);
+		expect(allBad.stderr).toContain("can be set up (see above); nothing was changed");
+		const unknown = plan({ good: { rerank: true } }, ["--agent", "nobody"]);
+		expect([unknown.status, unknown.wrote]).toEqual([1, false]);
+		expect(unknown.stderr).toContain("agent 'nobody' is not in");
+	});
+});
+
 test("the shell scripts parse", () => {
 	for (const script of ["bin/omp-bots", "install.sh", "uninstall.sh", "scripts/fetch-reranker.sh"]) {
 		const res = Bun.spawnSync(["bash", "-n", path.join(REPO, script)], { stderr: "pipe" });

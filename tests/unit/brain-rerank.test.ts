@@ -192,6 +192,8 @@ describe("settings", () => {
 			[{ rerank: { maxTokens: "512" } }, 'brain.rerank.maxTokens must be a whole number from 16 to 8192, not "512"'],
 			[{ rerank: { modelDir: "" } }, "brain.rerank.modelDir must be a directory path"],
 			[{ rerank: { candidate: 20 } }, 'brain.rerank has an unknown setting "candidate"'],
+			[{ rerank: { constructor: 2 } }, 'brain.rerank has an unknown setting "constructor"'],
+			[{ rerank: { "a\tb": 1 } }, 'brain.rerank has an unknown setting "a\\tb"'],
 			["on", 'brain must be an object, not "on"'],
 		];
 		for (const [brain, message] of refused) expect(brainProblems(brain).join("\n")).toContain(message);

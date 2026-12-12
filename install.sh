@@ -114,21 +114,47 @@ add_missing_settings() {
 
 [ $dry = 1 ] && say "dry run: nothing below is changed"
 
-# The agents' search options are checked first, with the extension's own rules (scripts/check-config.ts),
-# before anything is changed: an agent with an invalid value is not set up (omp-bots stays off for it), the
-# others are. Bun's own, or omp's (a Bun binary) when bun is not on PATH.
+# ---- plan: everything below up to "application files" only reads -------------------------------
+# The config the agents come from: the existing one, or the example a fresh install would copy.
+plan_config=$CONFIG
+[ -f "$CONFIG" ] || plan_config=$REPO/config.example.json
+jq -e '.agents | type == "object"' "$plan_config" >/dev/null 2>&1 || { echo "$plan_config is not valid JSON with an \"agents\" object" >&2; exit 1; }
+mapfile -t configured < <(jq -r '.agents | keys[]' "$plan_config")
+
+# The agents' search options, checked with the extension's own rules (scripts/check-config.ts): an agent
+# with an invalid value is not set up (omp-bots stays off for it) and counts for nothing below.
+# Bun's own, or omp's (a Bun binary) when bun is not on PATH; no transpiler cache, so nothing is written.
 if command -v bun >/dev/null 2>&1; then bun_cmd=(bun); else bun_cmd=(env BUN_BE_BUN=1 omp); fi
-check_config=$CONFIG
-[ -f "$CONFIG" ] || check_config=$REPO/config.example.json
-# (No transpiler cache: the check must not write anything, also under --dry-run.)
-problems=$(BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 "${bun_cmd[@]}" "$REPO/scripts/check-config.ts" "$check_config") || { echo "$check_config is not a valid omp-bots config (see above)" >&2; exit 1; }
+problems=$(BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 "${bun_cmd[@]}" "$REPO/scripts/check-config.ts" "$plan_config") || { echo "$plan_config is not a valid omp-bots config (see above)" >&2; exit 1; }
 declare -A bad_agent=()
 if [ -n "$problems" ]; then
 	while IFS=$'\t' read -r a msg; do warn "agent '$a': $msg"; bad_agent[$a]=1; done <<<"$problems"
 fi
-for a in "${only[@]}"; do
-	[ -z "${bad_agent[$a]:-}" ] || { echo "agent '$a' has invalid search options (above); fix them in $check_config and run install.sh again" >&2; exit 1; }
-done
+valid=()
+for a in "${configured[@]}"; do [ -n "${bad_agent[$a]:-}" ] || valid+=("$a"); done
+
+# The agents to set up: those named with --agent (each must exist and be valid), else every valid one.
+if [ ${#only[@]} -gt 0 ]; then
+	for a in "${only[@]}"; do
+		[ "$(jq -r --arg a "$a" '.agents[$a] != null' "$plan_config")" = true ] || { echo "agent '$a' is not in $plan_config" >&2; exit 1; }
+		[ -z "${bad_agent[$a]:-}" ] || { echo "agent '$a' has invalid search options (above); fix them in $plan_config and run install.sh again" >&2; exit 1; }
+	done
+else
+	for a in "${configured[@]}"; do [ -z "${bad_agent[$a]:-}" ] || warn "agent '$a' skipped until its search options are fixed"; done
+	only=("${valid[@]}")
+fi
+[ ${#only[@]} -gt 0 ] || { echo "no agent in $plan_config can be set up (see above); nothing was changed" >&2; exit 1; }
+
+# Shared dependencies serve every valid agent of this installation, selected or not (never a skipped
+# one): the reranker's runtime when one turns it on, the managed model when one of those has no
+# modelDir of its own; --reranker asks for both.
+valid_json=$(printf '%s\n' "${valid[@]}" | jq -R . | jq -sc .)
+needs=$(jq -r --argjson v "$valid_json" '[.agents | to_entries[] | select(.key as $k | $v | index($k)) | (.value.brain // {}) | (.rerank // false)]
+	| "\(map(. == true or type == "object") | any) \(map(. == true or (type == "object" and (has("modelDir") | not))) | any)"' "$plan_config") ||
+	{ echo "could not read the search options in $plan_config" >&2; exit 1; }
+with_model=$with_reranker
+[ "${needs#* }" = true ] && with_model=1
+if [ "${needs% *}" = true ] || [ $with_model = 1 ]; then with_reranker=1; fi
 
 say "application files -> $SHARE"
 act mkdir -p "$SHARE"
@@ -139,22 +165,13 @@ act ln -sfn "$SHARE/bin/omp-bots" "$BIN_DIR/omp-bots"
 say "configuration -> $CONFIG (kept if present)"
 act mkdir -p "$(dirname "$CONFIG")"
 act chmod 700 "$(dirname "$CONFIG")"
-plan_config=$CONFIG
 if [ ! -f "$CONFIG" ]; then
 	act install -m 600 "$REPO/config.example.json" "$CONFIG"
 	note "new config from config.example.json; edit the agent's name, model and projects there"
-	[ $dry = 1 ] && plan_config=$REPO/config.example.json
 fi
-jq -e '.agents | type == "object"' "$plan_config" >/dev/null 2>&1 || { echo "$plan_config is not valid JSON with an \"agents\" object" >&2; exit 1; }
-
-# The reranker's runtime is needed when an agent turns it on; the managed model only when one of
-# them uses the default model directory (no modelDir of its own), or with --reranker.
-with_model=$with_reranker
-if jq -e '[.agents[] | .brain.rerank // false | if type == "object" then (has("modelDir") | not) else . == true end] | any' "$plan_config" >/dev/null 2>&1; then with_model=1; fi
-if [ $with_model = 1 ] || jq -e '[.agents[] | .brain.rerank // false | (type == "object") or (. == true)] | any' "$plan_config" >/dev/null 2>&1; then with_reranker=1; fi
 
 # Dependencies of the installed copy: chrono-node (time-aware search) always; the ONNX runtime and
-# tokenizer only with the reranker. Bun's own, or omp's (a Bun binary) when bun is not on PATH.
+# tokenizer only with the reranker.
 deps=(install --cwd "$SHARE" --production --frozen-lockfile --silent)
 if [ $with_reranker = 1 ]; then say "dependencies (with the reranker's ONNX runtime)"; else say "dependencies"; deps+=(--omit optional); fi
 act "${bun_cmd[@]}" "${deps[@]}" || warn "could not install the dependencies in $SHARE; time-aware search and the reranker stay off until they are"
@@ -162,18 +179,6 @@ if [ $with_model = 1 ]; then
 	say "reranker model -> $SHARE/models/hs-rerank-1"
 	act bash "$SHARE/scripts/fetch-reranker.sh" "$SHARE/models/hs-rerank-1" || warn "could not fetch and verify the reranker model; brain_search runs without it"
 fi
-
-if [ ${#only[@]} -eq 0 ]; then
-	mapfile -t only < <(jq -r '.agents | keys[]' "$plan_config")
-	kept=()
-	for a in "${only[@]}"; do
-		if [ -n "${bad_agent[$a]:-}" ]; then warn "agent '$a' skipped until its search options are fixed"; else kept+=("$a"); fi
-	done
-	only=("${kept[@]}")
-fi
-for agent in "${only[@]}"; do
-	[ "$(jq -r --arg a "$agent" '.agents[$a] != null' "$plan_config")" = true ] || { echo "agent '$agent' is not in $plan_config" >&2; exit 1; }
-done
 
 acfg() { jq -r --arg a "$agent" "$1" "$plan_config"; }
 for agent in "${only[@]}"; do

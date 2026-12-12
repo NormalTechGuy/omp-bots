@@ -97,11 +97,11 @@ export function brainProblems(brain: unknown): string[] {
 			if (typeof v !== "string" || !v.trim()) out.push("brain.rerank.modelDir must be a directory path");
 			continue;
 		}
-		const lim = RERANK_LIMITS[k as keyof typeof RERANK_LIMITS];
-		if (!lim) {
-			out.push(`brain.rerank has an unknown setting "${k}" (known: modelDir, ${Object.keys(RERANK_LIMITS).join(", ")})`);
+		if (!Object.hasOwn(RERANK_LIMITS, k)) {
+			out.push(`brain.rerank has an unknown setting ${JSON.stringify(k)} (known: modelDir, ${Object.keys(RERANK_LIMITS).join(", ")})`);
 			continue;
 		}
+		const lim = RERANK_LIMITS[k as keyof typeof RERANK_LIMITS];
 		const [least, most, whole] = lim;
 		if (typeof v !== "number" || !Number.isFinite(v) || v < least || v > most || (whole && !Number.isInteger(v))) {
 			out.push(`brain.rerank.${k} must be ${whole ? "a whole number" : "a number"} from ${least} to ${most}, not ${JSON.stringify(v)}`);
