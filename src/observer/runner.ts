@@ -1,25 +1,22 @@
 /**
  * The note-taker loop: decides when a session has enough new conversation,
- * keeps the daily spending cap, calls the cheap model once per run and writes
- * its answer into the library. State (last observed entry per session, spend
- * per UTC day) lives in one JSON file written atomically.
+ * calls the cheap model once per run and writes its answer into the library.
+ * State (last observed entry per session, spend per UTC day, kept as a record)
+ * lives in one JSON file written atomically.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ModelCaller, ObserverSettings, SessionEntryLike } from "../core/types";
 import { commitLibrary } from "../library/git";
-import { type ObserverLibrary, type ObserverMemory, applyObservation, findSessionNote, localDate, threadsPath } from "./apply";
+import { activeWorkPath, type ObserverLibrary, type ObserverMemory, applyObservation, findSessionNote, localDate, threadsPath } from "./apply";
 import { OBSERVER_SYSTEM, buildUserMessage, parseObserverOutput } from "./prompt";
-import { serializeSpan } from "./serialize";
+import { serializeSpan, spanChars } from "./serialize";
 
-/** Characters per token used for thresholds and cost estimates. */
+/** Characters per token used for thresholds. */
 const CHARS_PER_TOKEN = 2.3;
 /** Answer budget of one call (tokens). */
-const MAX_OUTPUT_TOKENS = 4000;
-/** List prices used for the pre-call estimate (USD per million tokens). */
-const INPUT_USD_PER_M = 1;
-const OUTPUT_USD_PER_M = 5;
+const MAX_OUTPUT_TOKENS = 6000;
 /** Largest span sent in one call (characters); older text beyond it is cut. */
 const MAX_SPAN_CHARS = 120_000;
 /** Existing memory statements shown to the model to avoid duplicates. */
@@ -109,16 +106,10 @@ function entryMs(entries: readonly SessionEntryLike[], id: string | undefined): 
 	return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-/** Pre-call cost estimate in USD: input at list price plus a full answer. */
-export function estimateCostUsd(inputChars: number): number {
-	return ((inputChars / CHARS_PER_TOKEN) * INPUT_USD_PER_M + MAX_OUTPUT_TOKENS * OUTPUT_USD_PER_M) / 1_000_000;
-}
-
 /**
  * The note-taker of one agent. Invariants: never calls the model when
- * disabled, when nothing new is pending, or when the call could take today's
- * (UTC) spend over `dailyCapUsd`; advances a session's last observed entry
- * only after the answer was parsed and written.
+ * disabled or when nothing new is pending; advances a session's last observed
+ * entry only after the answer was parsed and written.
  */
 export class Observer {
 	readonly #opts: ObserverOptions;
@@ -131,11 +122,18 @@ export class Observer {
 		this.#commit = opts.commit ?? ((root, message) => commitLibrary(root, message));
 	}
 
-	/** Characters of serializable conversation after the session's last observed entry. */
-	pending(sessionId: string, entries: readonly SessionEntryLike[]): { newChars: number; fromEntryId?: string } {
+	/**
+	 * Characters of serializable conversation after the session's last observed
+	 * entry; counting stops at `stopAt` when given.
+	 */
+	pending(sessionId: string, entries: readonly SessionEntryLike[], stopAt?: number): { newChars: number; fromEntryId?: string } {
 		const fromEntryId = loadState(this.#opts.stateFile).sessions[sessionId]?.lastEntryId;
-		const span = serializeSpan(entries, fromEntryId, { maxChars: Number.POSITIVE_INFINITY });
-		return { newChars: span.chars, fromEntryId };
+		return { newChars: spanChars(entries, fromEntryId, stopAt), fromEntryId };
+	}
+
+	/** Time (ms) of the last entry the note-taker has observed in this session, if any. */
+	observedThrough(sessionId: string, entries: readonly SessionEntryLike[]): number | undefined {
+		return entryMs(entries, loadState(this.#opts.stateFile).sessions[sessionId]?.lastEntryId);
 	}
 
 	/**
@@ -147,7 +145,7 @@ export class Observer {
 		const { settings } = this.#opts;
 		if (!settings.enabled) return false;
 		const threshold = settings.minNewTokens * CHARS_PER_TOKEN;
-		const { newChars } = this.pending(sessionId, entries);
+		const { newChars } = this.pending(sessionId, entries, 4 * threshold);
 		if (newChars >= 4 * threshold) return true;
 		return newChars >= threshold && this.#now().getTime() - lastActivityAt >= settings.idleMinutes * 60_000;
 	}
@@ -164,8 +162,6 @@ export class Observer {
 
 		const now = this.#now();
 		const day = now.toISOString().slice(0, 10);
-		const spent = state.spend[day] ?? 0;
-		if (spent >= settings.dailyCapUsd) return idle(`daily cap reached: $${spent.toFixed(4)} of $${settings.dailyCapUsd}`);
 
 		const sessionRel = findSessionNote(lib, agentFolder, args.sessionId);
 		const memories = memory
@@ -178,14 +174,11 @@ export class Observer {
 			project: args.project,
 			today: localDate(now),
 			openThreads: lib.read(threadsPath(agentFolder, args.project))?.body,
+			activeWork: lib.read(activeWorkPath(agentFolder, args.project))?.body,
 			previousSummary: sessionRel ? sessionSummary(lib.read(sessionRel)?.body) : undefined,
 			memories,
 			span: span.text,
 		});
-		const estimate = estimateCostUsd(OBSERVER_SYSTEM.length + user.length);
-		if (spent + estimate > settings.dailyCapUsd) {
-			return idle(`daily cap: estimated $${estimate.toFixed(4)} on top of $${spent.toFixed(4)} would pass $${settings.dailyCapUsd}`);
-		}
 
 		let answer: { text: string; costUsd: number };
 		try {
@@ -193,8 +186,8 @@ export class Observer {
 		} catch (err) {
 			return idle(`model call failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
-		const costUsd = answer.costUsd > 0 ? answer.costUsd : estimate;
-		state.spend[day] = spent + costUsd;
+		const costUsd = answer.costUsd;
+		state.spend[day] = (state.spend[day] ?? 0) + costUsd;
 
 		const parsed = parseObserverOutput(answer.text);
 		if (!parsed.ok) {

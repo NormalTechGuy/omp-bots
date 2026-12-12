@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { SessionEntryLike } from "../../src/core/types";
-import { serializeSpan } from "../../src/observer/serialize";
+import { serializeSpan, spanChars } from "../../src/observer/serialize";
 import { agent, at, owner, toolResult } from "./observer-fakes";
 
 const span: SessionEntryLike[] = [
@@ -42,6 +42,16 @@ describe("serializeSpan", () => {
 		expect(tail.chars).toBe(0);
 		expect(tail.lastId).toBe("e9");
 		expect(serializeSpan(span, "e8", { maxChars: 10_000 }).lastId).toBeUndefined();
+	});
+
+	test("spanChars equals the serialized length and stops counting at stopAt", () => {
+		for (const from of [undefined, "e2", "e4", "e8"]) {
+			expect(spanChars(span, from)).toBe(serializeSpan(span, from, { maxChars: 10_000 }).chars);
+		}
+		const full = spanChars(span, undefined);
+		const stopped = spanChars(span, undefined, 40);
+		expect(stopped).toBeGreaterThanOrEqual(40);
+		expect(stopped).toBeLessThan(full);
 	});
 
 	test("long tool output and arguments are shortened to one line", () => {

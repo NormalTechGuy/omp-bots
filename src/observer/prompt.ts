@@ -44,6 +44,24 @@ export interface MemoryProposal {
 	quote?: string;
 	entryId: string;
 }
+/** One piece of work in flight, as the note-taker last saw it. */
+export interface ActiveItem {
+	/** Issue or merge request reference and a few words. */
+	item: string;
+	status: ActiveStatus;
+	/** Worker name or session id handling it. */
+	worker?: string;
+	/** Checkout path or branch it works in. */
+	checkout?: string;
+	/** Last commit SHA seen for it. */
+	sha?: string;
+	/** Paths or URLs of logs, reports, screenshots or pipelines that show its state. */
+	evidence: string[];
+	/** The next gate: what must happen before it moves on. */
+	next?: string;
+}
+export const ACTIVE_STATUSES = ["active", "done"] as const;
+export type ActiveStatus = (typeof ACTIVE_STATUSES)[number];
 
 /** The note-taker's validated answer. */
 export interface ObserverOutput {
@@ -52,6 +70,8 @@ export interface ObserverOutput {
 	observations: Observation[];
 	/** The complete updated thread list (open ones carried over). */
 	threads: Thread[];
+	/** The complete updated list of work in flight (active ones carried over). */
+	activeWork: ActiveItem[];
 	commitments: Commitment[];
 	waitingOnOwner: { text: string }[];
 	decisions: Decision[];
@@ -61,7 +81,7 @@ export interface ObserverOutput {
 export type ParseResult = { ok: true; value: ObserverOutput; dropped: number } | { ok: false; error: string };
 
 /** System prompt of the note-taker. Byte-stable (no dates or names) so providers can cache it. */
-export const OBSERVER_SYSTEM = `You are the note-taker of a persistent AI agent that works for one owner. You read a span of the agent's conversation with the owner and write the agent's notes: a dated work log, the session's title and summary, the open threads, commitments, items waiting on the owner, decisions, and proposals for long-term memory.
+export const OBSERVER_SYSTEM = `You are the note-taker of a persistent AI agent that works for one owner. You read a span of the agent's conversation with the owner and write the agent's notes: a dated work log, the session's title and summary, the open threads, the work in flight, commitments, items waiting on the owner, decisions, and proposals for long-term memory.
 
 The conversation is serialized one item per line:
 - "[HH:MM owner] text #id" is the owner's own words.
@@ -78,6 +98,7 @@ Rules:
 - Never copy secrets, tokens, passwords, keys or credentials into any field.
 - Observations: the meaningful events of the span, oldest first, each with a priority: "high" for decisions, owner instructions, blockers and failures; "medium" for progress and findings; "low" for routine activity.
 - Threads: return the COMPLETE updated list of threads. Carry over every thread of the current open threads note unchanged unless the conversation changed it; add new ones; mark finished ones "done" (they are then removed from the list after being logged once). Status is one of "open", "waiting-on-owner", "blocked", "done". "next" is the next concrete step.
+- Active work: return the COMPLETE updated list of work in flight: each issue, merge request or task the agent or one of its workers is working on now. Carry over every item of the current active work note unless the conversation changed it; mark items that finished or were dropped "done". For each item: "item" is the issue or merge request reference and a few words; "worker" is the worker's name or session id handling it; "checkout" is the checkout path or branch it works in; "sha" is the last commit SHA seen for it; "evidence" lists paths or URLs of logs, reports, screenshots or pipelines that show its state; "next" is the next gate, what must happen before it moves on. Copy names, ids, paths, SHAs and URLs exactly as they appear; leave a field out rather than guess one. This list is what the agent reads to pick its work back up after older output is trimmed from its view.
 - Commitments: what the agent promised to do, with a due time when one was said.
 - Waiting on owner: questions or approvals the agent needs from the owner.
 - Decisions: decisions made in this span, with the reason ("why"), the owner's exact words ("quote") and the entry id where it was made.
@@ -91,6 +112,7 @@ JSON shape:
   "sessionSummary": "string",
   "observations": [{"time": "HH:MM", "priority": "high|medium|low", "text": "string", "refs": ["entryId"]}],
   "threads": [{"title": "string", "status": "open|waiting-on-owner|blocked|done", "detail": "string", "next": "string (optional)"}],
+  "activeWork": [{"item": "string", "status": "active|done", "worker": "string (optional)", "checkout": "string (optional)", "sha": "string (optional)", "evidence": ["string"], "next": "string (optional)"}],
   "commitments": [{"text": "string", "due": "string (optional)"}],
   "waitingOnOwner": [{"text": "string"}],
   "decisions": [{"text": "string", "why": "string", "quote": "string", "entryId": "string"}],
@@ -105,6 +127,8 @@ export interface ObserverPromptInput {
 	today: string;
 	/** Body of the current open threads note, if any. */
 	openThreads?: string;
+	/** Body of the current active work note, if any. */
+	activeWork?: string;
 	/** Summary of this session written by an earlier run, if any. */
 	previousSummary?: string;
 	/** Statements of existing active and candidate memories. */
@@ -122,6 +146,9 @@ export function buildUserMessage(input: ObserverPromptInput): string {
 		"",
 		"## Current open threads",
 		input.openThreads?.trim() || "(none)",
+		"",
+		"## Current active work",
+		input.activeWork?.trim() || "(none)",
 		"",
 		"## Previous summary of this session",
 		input.previousSummary?.trim() || "(none: this is the first span of the session)",
@@ -215,6 +242,14 @@ function readThread(o: Obj): Thread | undefined {
 	return { title, status, detail: str(o.detail) ?? "", next: str(o.next) };
 }
 
+function readActive(o: Obj): ActiveItem | undefined {
+	const item = str(o.item);
+	const status = oneOf(o.status, ACTIVE_STATUSES);
+	if (!item || !status) return undefined;
+	const evidence = Array.isArray(o.evidence) ? o.evidence.map(str).filter((e): e is string => e !== undefined) : [];
+	return { item, status, worker: str(o.worker), checkout: str(o.checkout), sha: str(o.sha), evidence, next: str(o.next) };
+}
+
 function readCommitment(o: Obj): Commitment | undefined {
 	const text = str(o.text);
 	return text ? { text, due: str(o.due) } : undefined;
@@ -257,6 +292,7 @@ export function parseObserverOutput(text: string): ParseResult {
 		sessionSummary: str(root.sessionSummary) ?? "",
 		observations: items(root.observations, readObservation, counter),
 		threads: items(root.threads, readThread, counter),
+		activeWork: items(root.activeWork, readActive, counter),
 		commitments: items(root.commitments, readCommitment, counter),
 		waitingOnOwner: items(root.waitingOnOwner, readWaiting, counter),
 		decisions: items(root.decisions, readDecision, counter),

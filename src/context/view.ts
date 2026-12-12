@@ -39,7 +39,7 @@ import type {
 	ToolCallBlock,
 	ToolResultMsg,
 } from "../core/types";
-import { CUT_ENTRY_TYPE } from "../core/types";
+import { CUT_ENTRY_TYPE, HANDOFF_TYPE } from "../core/types";
 
 /** Character equivalent of one image in size estimates (about 1.6k tokens, the provider's cost of a full-size image). */
 export const IMAGE_CHARS = 4_000;
@@ -134,6 +134,7 @@ export function latestCut(entries: readonly SessionEntryLike[]): CutRecord | und
 		if (!("reason" in d) || (d.reason !== "batch" && d.reason !== "cold" && d.reason !== "manual")) continue;
 		const cut: CutRecord = { v: 1, throughTs: d.throughTs, at: d.at, reason: d.reason };
 		if ("openTurnTs" in d && typeof d.openTurnTs === "number" && Number.isFinite(d.openTurnTs)) cut.openTurnTs = d.openTurnTs;
+		if ("handoff" in d && typeof d.handoff === "string" && d.handoff.trim()) cut.handoff = d.handoff;
 		return cut;
 	}
 	return undefined;
@@ -144,7 +145,10 @@ export function latestCut(entries: readonly SessionEntryLike[]): CutRecord | und
  * mutates the input. User messages, assistant text, compaction and branch
  * summaries, and every message in the keep window are passed through as is;
  * assistant messages of the turn in progress (now, or when the cut was taken)
- * are passed through as well.
+ * are passed through as well. A cut with a handoff adds it as one custom
+ * message right after the aged region (after any tool results there, so a
+ * call and its results stay together); its text and place depend only on the
+ * cut and the messages before it, so the view still only grows at the end.
  */
 export function projectView(messages: readonly Msg[], cut: CutRecord | undefined, s: ContextSettings): ProjectedView {
 	const out = messages.slice();
@@ -153,14 +157,21 @@ export function projectView(messages: readonly Msg[], cut: CutRecord | undefined
 	const lightFrom = Math.min(cut.openTurnTs ?? Number.POSITIVE_INFINITY, turnTs);
 	let masked = 0;
 	let savedChars = 0;
-	for (let i = 0; i < keepStart; i++) {
-		const ts = eff[i] as number;
+	let end = 0;
+	for (; end < messages.length; end++) {
+		const ts = eff[end] as number;
 		if (ts > cut.throughTs) break;
-		const t = trimMessage(messages[i] as Msg, s, ts >= lightFrom);
+		if (end >= keepStart) continue;
+		const t = trimMessage(messages[end] as Msg, s, ts >= lightFrom);
 		if (!t) continue;
-		out[i] = t.msg;
+		out[end] = t.msg;
 		masked++;
 		savedChars += t.saved;
+	}
+	if (cut.handoff && end > 0) {
+		while (end < messages.length && messages[end]?.role === "toolResult") end++;
+		const note: CustomMsg = { role: "custom", customType: HANDOFF_TYPE, content: cut.handoff, display: false, timestamp: cut.throughTs };
+		out.splice(end, 0, note);
 	}
 	return { messages: out, masked, savedChars };
 }
@@ -275,8 +286,7 @@ function pointerText(what: string, ref: string, size: ContentSize): string {
 	const parts: string[] = [];
 	if (size.chars > 0 || size.images === 0) parts.push(`${formatCount(size.chars)} chars`);
 	if (size.images > 0) parts.push(`${size.images} ${size.images === 1 ? "image" : "images"}`);
-	const recall =
-		size.images > 0 ? `brain_recall("${ref}") returns its text word for word (images are not kept)` : `brain_recall("${ref}") returns it word for word`;
+	const recall = size.images > 0 ? `brain_recall("${ref}") returns it word for word, images included` : `brain_recall("${ref}") returns it word for word`;
 	return `[earlier ${what}, ${parts.join(" and ")}, seen and used before; trimmed from context to save space. ${recall}]`;
 }
 

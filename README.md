@@ -131,7 +131,8 @@ Only one copy runs per agent and project: a second `run` exits with status 3 and
 
 Each agent keeps its memory as plain Markdown with YAML front matter under the library, by
 default `~/Agents/<agent folder>/`: one note per memory, daily logs, session notes, open threads
-per project, its SOUL, and `~/Agents/_shared/Owner.md` for preferences that apply to every agent. The
+and the work in flight (`Active work.md`) per project, its SOUL, and `~/Agents/_shared/Owner.md`
+for preferences that apply to every agent. The
 library is a git repository the agent commits to; derived files (the search index) live in
 `~/Agents/.omp-bots/` and are not committed.
 
@@ -164,7 +165,7 @@ Tern button / palette / omp-bots CLI
                  ├─ memory                    brain_remember / brain_update → Markdown notes with a lifecycle
                  ├─ fixed block               owner preferences + project rule files, frozen per conversation
                  ├─ fold                      omp's compaction summary replaced by the library notes
-                 └─ note-taker                daily log, open threads, session notes, candidates (cheap model, capped)
+                 └─ note-taker                daily log, open threads, active work, session notes, candidates (cheap model)
 ```
 
 | Capability | Native in omp / Tern | Configured | New code here |
@@ -178,7 +179,7 @@ Tern button / palette / omp-bots CLI
 | Compaction | `session_before_compact` hook | | `src/context/fold.ts` |
 | Long-term memory and search | | | `src/memory`, `src/library`, `src/brain` |
 | Local embeddings | omp's embedding worker | model name | `src/embed` (client) |
-| Note-taker | model registry, `completeSimple` | model, daily cap | `src/observer` |
+| Note-taker | model registry, `completeSimple` | model, thresholds | `src/observer` |
 | Button, palette, shortcut, status | Tern plugin SDK | label, keys | `tern-plugin/window.luau` |
 
 Design and reasons: [docs/design.md](docs/design.md), [docs/decisions.md](docs/decisions.md).

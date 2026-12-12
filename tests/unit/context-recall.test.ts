@@ -29,8 +29,8 @@ describe("findByPointer", () => {
 		const ids = pointersIn(view.messages);
 		expect(ids.sort()).toEqual(["a:00000002", "t:00000001", "w:" + worker.timestamp.toString(36)].sort());
 
-		expect(findByPointer(entries, "t:00000001")).toEqual({ title: "read output", text: out });
-		expect(findByPointer(entries, `w:${worker.timestamp.toString(36)}`)).toEqual({ title: "fleet-receipt message", text: report });
+		expect(findByPointer(entries, "t:00000001")).toEqual({ title: "read output", text: out, images: [] });
+		expect(findByPointer(entries, `w:${worker.timestamp.toString(36)}`)).toEqual({ title: "fleet-receipt message", text: report, images: [] });
 		const call = findByPointer(entries, "a:00000002");
 		expect(call?.title).toBe("write call");
 		expect(JSON.parse(call?.text ?? "{}")).toEqual({ name: "write", arguments: write.arguments });
@@ -60,7 +60,7 @@ describe("findByPointer", () => {
 			message: { role: "user", content: "new work", timestamp: c.now + 2000 },
 		};
 		const hit = findByPointer([...before, compaction, after], "t:00000001");
-		expect(hit).toEqual({ title: "bash output", text: filler("old log", 3000) });
+		expect(hit).toEqual({ title: "bash output", text: filler("old log", 3000), images: [] });
 	});
 
 	test("resolves custom messages stored as messages, and returns every report sharing a millisecond", () => {
@@ -78,19 +78,18 @@ describe("findByPointer", () => {
 		];
 		const hit = findByPointer(entries, `w:${at.toString(36)}`);
 		expect(hit?.text).toBe("[async-result]\nfirst report\n\n[omp-bots/recall]\nrecalled");
-		expect(findByPointer(entries, `w:${(at + 1).toString(36)}`)).toEqual({ title: "async-result message", text: "other" });
+		expect(findByPointer(entries, `w:${(at + 1).toString(36)}`)).toEqual({ title: "async-result message", text: "other", images: [] });
 	});
 
-	test("notes images that are not returned", () => {
+	test("returns the original's images with its text", () => {
 		const c = new Conversation();
 		c.user("look");
 		const call = c.call("read", { path: "shot.png" });
 		c.assistant([call]);
 		c.result(call, "Read image file [image/png]", 2);
 		const hit = findByPointer(c.entries(), "t:00000001");
-		expect(hit?.text.startsWith("Read image file [image/png]\n\n")).toBe(true);
-		expect(hit?.text).toContain("2 images");
-		expect(hit?.text).not.toContain(filler("img0", 50));
+		expect(hit?.text).toBe("Read image file [image/png]");
+		expect(hit?.images).toEqual([0, 1].map(i => ({ type: "image", data: filler(`img${i}`, 900), mimeType: "image/png" })));
 	});
 
 	test("returns undefined for unknown or malformed pointers", () => {

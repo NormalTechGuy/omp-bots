@@ -2,20 +2,21 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ObserverSettings, SessionEntryLike } from "../../src/core/types";
-import { estimateCostUsd, Observer } from "../../src/observer/runner";
+import { Observer } from "../../src/observer/runner";
 import { FakeCaller, agent, at, memoryStore, owner, tempLibrary } from "./observer-fakes";
 
 const SID = "9f8e7d6c-0000-4000-8000-000000000001";
 const NOW = new Date(at(12, 0));
 const DAY = NOW.toISOString().slice(0, 10);
 
-const settings: ObserverSettings = { enabled: true, model: "@smol", dailyCapUsd: 1, idleMinutes: 10, minNewTokens: 20, autoCommit: true };
+const settings: ObserverSettings = { enabled: true, model: "@smol", idleMinutes: 10, minNewTokens: 20, autoCommit: true };
 
 const answer = JSON.stringify({
 	sessionTitle: "Release planning",
 	sessionSummary: "Planned the weekly release.",
 	observations: [{ time: "11:00", priority: "high", text: "Owner set a weekly cadence.", refs: ["e1"] }],
 	threads: [{ title: "Release notes", status: "open", detail: "Draft started" }],
+	activeWork: [{ item: "#12 release notes", status: "active", worker: "Writer", sha: "abc1234", evidence: ["ci/run/7"], next: "review" }],
 	commitments: [],
 	waitingOnOwner: [],
 	decisions: [],
@@ -95,7 +96,7 @@ describe("Observer.run", () => {
 		expect(run.committed).toBe("abc123");
 		expect(run.wrote).toContain("PM/Projects/acme-api/Open threads.md");
 		expect(commits).toEqual(["PM: notes for Release planning"]);
-		expect(caller.calls[0]?.maxTokens).toBe(4000);
+		expect(caller.calls[0]?.maxTokens).toBe(6000);
 		expect(state().sessions[SID].lastEntryId).toBe("a1");
 		expect(state().spend[DAY]).toBe(0.003);
 
@@ -109,39 +110,35 @@ describe("Observer.run", () => {
 		expect(user).not.toContain("#o1");
 		expect(user).toContain("Planned the weekly release.");
 		expect(user).toContain("- **Release notes**: Draft started");
+		expect(user).toContain("## Current active work\n# Active work\n\n- **#12 release notes**\n  - Worker: Writer\n  - Last SHA: abc1234");
 		expect(user).toContain("- Releases go out weekly");
 		expect(state().sessions[SID].lastEntryId).toBe("a2");
-		expect(state().spend[DAY]).toBeCloseTo(0.003 + second.costUsd, 10);
-		expect(second.costUsd).toBeGreaterThan(0);
+		expect(state().spend[DAY]).toBe(0.003);
+		expect(second.costUsd).toBe(0);
 		expect(lib.list("PM/Sessions")).toHaveLength(1);
 	});
 
-	test("refuses before calling when today's spend reached the cap or the estimate would pass it", async () => {
-		const { observer, caller, stateFile } = setup();
+	test("has no spending cap: runs whatever was spent today", async () => {
+		const { observer, caller, stateFile, state } = setup();
 		fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-		fs.writeFileSync(stateFile, JSON.stringify({ v: 1, sessions: {}, spend: { [DAY]: 1 } }));
-		const atCap = await observer.run({ sessionId: SID, entries: conversation(2) });
-		expect(atCap).toMatchObject({ ran: false, costUsd: 0 });
-		expect(atCap.reason).toContain("daily cap");
-
-		fs.writeFileSync(stateFile, JSON.stringify({ v: 1, sessions: {}, spend: { [DAY]: 1 - estimateCostUsd(0) / 2 } }));
-		const nearCap = await observer.run({ sessionId: SID, entries: conversation(2) });
-		expect(nearCap.ran).toBe(false);
-		expect(nearCap.reason).toContain("estimated");
-		expect(caller.calls).toHaveLength(0);
-	});
-
-	test("yesterday's spend does not count against today", async () => {
-		const { observer, caller, stateFile } = setup();
-		fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-		fs.writeFileSync(stateFile, JSON.stringify({ v: 1, sessions: {}, spend: { "2000-01-01": 5 } }));
+		fs.writeFileSync(stateFile, JSON.stringify({ v: 1, sessions: {}, spend: { [DAY]: 1000 } }));
 		expect((await observer.run({ sessionId: SID, entries: conversation(2) })).ran).toBe(true);
 		expect(caller.calls).toHaveLength(1);
+		expect(state().spend[DAY]).toBeCloseTo(1000.003, 10);
+	});
+
+	test("observedThrough is the time of the last observed entry", async () => {
+		const { observer } = setup();
+		const entries = conversation(2);
+		expect(observer.observedThrough(SID, entries)).toBeUndefined();
+		await observer.run({ sessionId: SID, entries });
+		const last = entries.at(-1);
+		expect(observer.observedThrough(SID, entries)).toBe(last?.message?.timestamp ?? Date.parse(last?.timestamp ?? ""));
 	});
 
 	test("an unusable answer records the spend but does not advance the session", async () => {
 		const { observer, caller, state, lib } = setup({}, [
-			{ text: "Sorry, I cannot help with that.", costUsd: 0 },
+			{ text: "Sorry, I cannot help with that.", costUsd: 0.001 },
 			{ text: answer, costUsd: 0.002 },
 		]);
 		const entries = conversation(2);
@@ -149,8 +146,8 @@ describe("Observer.run", () => {
 		expect(failed.ran).toBe(true);
 		expect(failed.reason).toContain("no JSON object");
 		expect(failed.wrote).toEqual([]);
-		expect(failed.costUsd).toBeGreaterThan(0);
-		expect(state().spend[DAY]).toBe(failed.costUsd);
+		expect(failed.costUsd).toBe(0.001);
+		expect(state().spend[DAY]).toBe(0.001);
 		expect(state().sessions[SID]).toBeUndefined();
 		expect(lib.list("PM", { recursive: true })).toEqual([]);
 

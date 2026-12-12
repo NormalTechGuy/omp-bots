@@ -77,8 +77,6 @@ export interface ObserverSettings {
 	enabled: boolean;
 	/** Model spec or role alias, e.g. "@smol" or "anthropic/claude-haiku-5-5". */
 	model: string;
-	/** Daily spending cap in USD at list price. */
-	dailyCapUsd: number;
 	/** Minutes of idleness before the note-taker runs. */
 	idleMinutes: number;
 	/** Minimum new conversation (estimated tokens) before it runs. */
@@ -111,7 +109,6 @@ export const DEFAULT_CONTEXT: ContextSettings = {
 export const DEFAULT_OBSERVER: ObserverSettings = {
 	enabled: true,
 	model: "@smol",
-	dailyCapUsd: 2,
 	idleMinutes: 10,
 	minNewTokens: 4_000,
 	autoCommit: true,
@@ -251,8 +248,16 @@ export interface CutRecord {
 	 * written without it: the turn in progress now is protected instead.
 	 */
 	openTurnTs?: number;
+	/**
+	 * Where-things-stand note shown to the model right after the trimmed part
+	 * for as long as this is the latest cut (the agent's active work as its
+	 * note-taker last wrote it). Kept in the record so the view stays byte-stable.
+	 */
+	handoff?: string;
 }
 export const CUT_ENTRY_TYPE = "omp-bots/cut";
+/** Custom type of the handoff message the view places after the trimmed part. */
+export const HANDOFF_TYPE = "omp-bots/handoff";
 
 // ---------------------------------------------------------------------------
 // Library and memory

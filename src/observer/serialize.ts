@@ -133,6 +133,27 @@ function entryLines(entry: SessionEntryLike): string[] {
 }
 
 /**
+ * Characters `serializeSpan` would give for the entries after `fromEntryId`
+ * (no `maxChars` limit), counting stopped once `stopAt` is reached: a cheap
+ * "is there enough new conversation" check that does not build the text.
+ */
+export function spanChars(entries: readonly SessionEntryLike[], fromEntryId: string | undefined, stopAt = Number.POSITIVE_INFINITY): number {
+	let start = 0;
+	if (fromEntryId !== undefined) {
+		const at = entries.findIndex(e => e.id === fromEntryId);
+		if (at >= 0) start = at + 1;
+	}
+	let chars = -1;
+	for (let i = start; i < entries.length; i++) {
+		for (const text of entryLines(entries[i] as SessionEntryLike)) {
+			chars += text.length + 1;
+			if (chars >= stopAt) return chars;
+		}
+	}
+	return Math.max(0, chars);
+}
+
+/**
  * Serialize the entries after `fromEntryId` (exclusive), in the order given.
  * When `fromEntryId` is undefined or not among the entries, the whole list is
  * the span. When the text exceeds `maxChars`, the oldest lines are dropped and

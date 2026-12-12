@@ -16,11 +16,12 @@ import { buildFold } from "../context/fold";
 import { findByPointer } from "../context/recall";
 import { decideCut, latestCut, messageChars, projectView } from "../context/view";
 import { loadConfig, resolveIdentity, stateRoot } from "../core/config";
-import { CUT_ENTRY_TYPE, type CutRecord, type Identity, type ModelCaller, type Msg, type SessionEntryLike } from "../core/types";
+import { CUT_ENTRY_TYPE, type CutRecord, type Identity, type ImageBlock, type ModelCaller, type Msg, type SessionEntryLike } from "../core/types";
 import { OmpWorkerEmbedder } from "../embed/omp-worker";
 import { commitLibrary } from "../library/git";
 import { Library, sha256 } from "../library/notes";
 import { MemoryStore, renderMemory } from "../memory/store";
+import { activeWorkPath, threadsPath } from "../observer/apply";
 import { Observer } from "../observer/runner";
 import { buildRulesBlock } from "./rules";
 import { writePointer } from "./pointer";
@@ -43,6 +44,12 @@ const RECALL_TYPE = "omp-bots/recall";
 const RECALL_WAIT_MS = 3_000;
 /** Longest automatic recall waits for the query's vector before searching on keywords and links alone. */
 const QUERY_EMBED_MS = 1_500;
+/** Largest active-work note carried into a cut's handoff (characters). */
+const HANDOFF_MAX_CHARS = 6_000;
+/** After a failed note-taker call, the next automatic one waits this long. */
+const OBSERVER_RETRY_MS = 5 * 60_000;
+/** Most images brain_recall returns from one pointer. */
+const RECALL_MAX_IMAGES = 8;
 
 /** The command word of a shell line, skipping leading VAR=value assignments. */
 function firstWord(command: string): string {
@@ -64,6 +71,10 @@ interface Runtime {
 	lastActivityAt: number;
 	idleTimer?: unknown;
 	reconciled?: Promise<unknown>;
+	/** The note-taker run in progress, if any (one at a time). */
+	observing?: Promise<void>;
+	/** When an automatic note-taker run last failed (ms). */
+	observerFailedAt?: number;
 }
 
 // omp's SessionEntry and AgentMessage unions are wider than the structural
@@ -106,6 +117,42 @@ function trace(event: string, data?: Record<string, unknown>): void {
 	const file = process.env.OMP_BOTS_TRACE;
 	if (!file) return;
 	fs.appendFileSync(file, `${JSON.stringify({ t: new Date().toISOString(), event, ...data })}\n`);
+}
+
+/** An image of a recalled original, with its content hash and the blob file that holds it, when there is one. */
+interface RecalledImage {
+	data: string;
+	mimeType: string;
+	hash: string;
+	file?: string;
+}
+
+/**
+ * Images of a recalled original, ready to return (base64), each with its
+ * sha256 and the file in the profile's blob store holding it (omp stores
+ * images there by content hash). A `blob:sha256:` reference whose file is gone
+ * is left out. At most RECALL_MAX_IMAGES.
+ */
+function recallImages(images: readonly ImageBlock[], blobsDir: string): RecalledImage[] {
+	const out: RecalledImage[] = [];
+	for (const im of images.slice(0, RECALL_MAX_IMAGES)) {
+		const ref = /^blob:sha256:([a-f0-9]{64})$/.exec(im.data)?.[1];
+		let data = im.data;
+		let hash: string;
+		if (ref) {
+			try {
+				data = fs.readFileSync(path.join(blobsDir, ref)).toString("base64");
+			} catch {
+				continue;
+			}
+			hash = ref;
+		} else {
+			hash = sha256(Buffer.from(im.data, "base64"));
+		}
+		const file = path.join(blobsDir, hash);
+		out.push({ data, mimeType: im.mimeType, hash, file: fs.existsSync(file) ? file : undefined });
+	}
+	return out;
 }
 
 export default function ompBots(pi: ExtensionAPI) {
@@ -281,23 +328,76 @@ export default function ompBots(pi: ExtensionAPI) {
 	// ---- context engine: cache-aware view ----------------------------------------------
 	pi.on("context", async (event, ctx) => {
 		if (ctx.agent.kind !== "main" || !rt || !rt.id.context.enabled) return;
+		const r = rt;
 		const raw: unknown = event.messages;
 		const messages = raw as Msg[];
 		const entries = branchOf(ctx);
 		trace("context:start", { messages: messages.length, entries: entries.length });
 		let cut = latestCut(entries);
-		const next = decideCut({ messages, cut, settings: rt.id.context, now: Date.now() });
+		const now = Date.now();
+		let next = decideCut({ messages, cut, settings: r.id.context, now });
+		// A batch cut waits until the note-taker has seen what it trims, so the handoff
+		// describes the trimmed work; it waits at most until twice the batch size.
+		if (next?.reason === "batch" && r.id.observer.enabled && (r.observer.observedThrough(r.sessionId, entries) ?? Number.NEGATIVE_INFINITY) < next.throughTs) {
+			const overdue = decideCut({ messages, cut, settings: { ...r.id.context, batchTokens: r.id.context.batchTokens * 2 }, now });
+			if (!overdue) {
+				observeNow(r, ctx, "before a cut");
+				trace("context:postponed", { throughTs: next.throughTs });
+				next = undefined;
+			}
+		}
 		trace("context:decided", { cut: next ?? null });
 		if (next) {
+			const handoff = handoffText(r);
+			if (handoff) next.handoff = handoff;
 			pi.appendEntry<CutRecord>(CUT_ENTRY_TYPE, next);
 			cut = next;
 		}
 		if (!cut) return;
-		const view = projectView(messages, cut, rt.id.context);
-		trace("context:view", { masked: view.masked, savedChars: view.savedChars });
-		if (view.masked === 0) return;
+		const view = projectView(messages, cut, r.id.context);
+		trace("context:view", { masked: view.masked, savedChars: view.savedChars, handoff: view.messages.length > messages.length });
+		if (view.masked === 0 && view.messages.length === messages.length) return;
 		return { messages: view.messages as never };
 	});
+
+	/**
+	 * The handoff for a new cut: the agent's active work note as the note-taker
+	 * last wrote it, introduced as notes that may be out of date. Undefined when
+	 * nothing is in flight.
+	 */
+	function handoffText(r: Runtime): string | undefined {
+		const rel = activeWorkPath(r.id.folder, r.id.projectId);
+		const note = r.lib.read(rel);
+		let body = note?.body.trim() ?? "";
+		if (!body.includes("- **")) return undefined;
+		if (body.length > HANDOFF_MAX_CHARS) {
+			body = `${body.slice(0, body.lastIndexOf("\n", HANDOFF_MAX_CHARS))}\n\n(The rest is cut to fit; read the note for all of it.)`;
+		}
+		const updated = typeof note?.fm?.updated === "string" ? `, updated ${note.fm.updated}` : "";
+		return `Your notes on the work in flight (${rel} in your library${updated}). Older output before this point was trimmed from your view; your note-taker wrote these notes from it so you can pick the work back up. They can be out of date: check GitLab and your workers before acting on them. Open threads: ${threadsPath(r.id.folder, r.id.projectId)}.\n\n${body}`;
+	}
+
+	/** Run the note-taker in the background unless a run is in progress or one failed recently. */
+	function observeNow(r: Runtime, ctx: ExtensionContext, why: string): void {
+		if (r.observing || (r.observerFailedAt !== undefined && Date.now() - r.observerFailedAt < OBSERVER_RETRY_MS)) return;
+		const entries = branchOf(ctx);
+		trace("observer:start", { why });
+		r.observing = r.observer
+			.run({ sessionId: r.sessionId, entries, project: r.id.projectId })
+			.then(report => {
+				trace("observer:end", { ran: report.ran, reason: report.reason ?? null, wrote: report.wrote.length, costUsd: report.costUsd });
+				if (!report.ran && report.reason?.startsWith("model call failed")) r.observerFailedAt = Date.now();
+				else r.observerFailedAt = undefined;
+				if (report.ran && report.wrote.length) r.reconciled = r.service.reconcile();
+			})
+			.catch((err: unknown) => {
+				r.observerFailedAt = Date.now();
+				trace("observer:error", { error: String(err) });
+			})
+			.finally(() => {
+				r.observing = undefined;
+			});
+	}
 
 	// ---- fold: replace omp's compaction summary with the library digest ----------------
 	pi.on("session_before_compact", async (event, ctx) => {
@@ -342,6 +442,8 @@ export default function ompBots(pi: ExtensionAPI) {
 	function foldDigest(r: Runtime): string {
 		const parts: string[] = [];
 		const base = r.id.projectId ? `${r.id.folder}/Projects/${r.id.projectId}` : r.id.folder;
+		const active = r.lib.read(activeWorkPath(r.id.folder, r.id.projectId));
+		if (active?.body.includes("- **")) parts.push(`## Active work\n\n${active.body.replace(/^# Active work\s*/, "").trim()}`);
 		const threads = r.lib.read(`${base}/Open threads.md`);
 		if (threads?.body.trim()) parts.push(`## Open threads\n\n${threads.body.trim()}`);
 		const logs = r.lib.list(`${base}/Log`, { ext: ".md" }).slice(-3);
@@ -403,7 +505,13 @@ export default function ompBots(pi: ExtensionAPI) {
 		return { ...(systemPrompt ? { systemPrompt } : {}), ...(message ? { message } : {}) };
 	});
 
-	// ---- idle: note-taker and library commit ---------------------------------------------
+	// ---- note-taker: while busy (enough new conversation), when idle, before cuts -------
+	pi.on("turn_end", async (_e, ctx) => {
+		if (ctx.agent.kind !== "main" || !rt) return;
+		liveCtx = ctx;
+		if (!rt.observing && rt.observer.due(rt.sessionId, branchOf(ctx), rt.lastActivityAt)) observeNow(rt, ctx, "enough new conversation");
+	});
+
 	pi.on("agent_end", async (_e, ctx) => {
 		if (ctx.agent.kind !== "main" || !rt) return;
 		liveCtx = ctx;
@@ -412,16 +520,11 @@ export default function ompBots(pi: ExtensionAPI) {
 		r.lastActivityAt = Date.now();
 		if (r.idleTimer) ctx.clearTimer(r.idleTimer as never);
 		const delay = Math.max(1, r.id.observer.idleMinutes) * 60_000;
-		r.idleTimer = ctx.setTimeout(async () => {
+		r.idleTimer = ctx.setTimeout(() => {
 			r.idleTimer = undefined;
 			if (!ctx.isIdle()) return;
-			const entries = branchOf(ctx);
-			if (r.observer.due(r.sessionId, entries, r.lastActivityAt)) {
-				const report = await r.observer.run({ sessionId: r.sessionId, entries, project: r.id.projectId });
-				if (report.ran && report.wrote.length) r.reconciled = r.service.reconcile();
-			} else if (r.id.observer.autoCommit) {
-				commitLibrary(r.lib.root, `${r.id.folder}: library edits`);
-			}
+			if (r.observer.due(r.sessionId, branchOf(ctx), r.lastActivityAt)) observeNow(r, ctx, "idle");
+			else if (r.id.observer.autoCommit) commitLibrary(r.lib.root, `${r.id.folder}: library edits`);
 		}, delay);
 	});
 
@@ -486,7 +589,18 @@ export default function ompBots(pi: ExtensionAPI) {
 				const start = params.offset ?? 0;
 				const page = hit.text.slice(start, start + 12_000);
 				const more = start + page.length < hit.text.length ? `\n\n[more: brain_recall("${params.ref}", offset ${start + page.length})]` : "";
-				return text(`${hit.title}\n\n${page}${more}`);
+				// Images come with the first page only.
+				const images = start === 0 ? recallImages(hit.images, path.join(r.id.profileDir, "blobs")) : [];
+				const listed = images.map((im, i) => `image ${i + 1}: ${im.mimeType}, sha256 ${im.hash}${im.file ? `, file ${im.file}` : ""}`);
+				const omitted = start === 0 && hit.images.length > images.length ? [`(${hit.images.length - images.length} more images not returned)`] : [];
+				const notes = listed.length || omitted.length ? `\n\n${[...listed, ...omitted].join("\n")}` : "";
+				return {
+					content: [
+						{ type: "text" as const, text: `${hit.title}\n\n${page}${more}${notes}` },
+						...images.map(im => ({ type: "image" as const, data: im.data, mimeType: im.mimeType })),
+					],
+					details: undefined,
+				};
 			}
 			const res = await r.service.recall(params.ref, { offset: params.offset });
 			if (!res) return text(`Nothing found for ref ${params.ref}; it may have been deleted or renamed. Search again.`);

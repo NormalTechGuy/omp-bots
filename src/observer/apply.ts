@@ -1,13 +1,14 @@
 /**
  * Writes one note-taker answer into the library: the daily log section, the
- * session note, the open threads note and candidate memories. Owner edits
- * win: a log or session note the owner changed is only ever appended to.
+ * session note, the open threads note, the active work note and candidate
+ * memories. Owner edits win: a log or session note the owner changed is only
+ * ever appended to.
  */
 
 import type { MemoryNote } from "../core/types";
 import { type Library, slugTitle } from "../library/notes";
 import type { MemoryStore } from "../memory/store";
-import type { Decision, ObserverOutput, Priority, Thread, ThreadStatus } from "./prompt";
+import type { ActiveItem, Decision, ObserverOutput, Priority, Thread, ThreadStatus } from "./prompt";
 import { clock } from "./serialize";
 
 /** The library operations the note-taker uses. */
@@ -55,6 +56,11 @@ export function localDate(d: Date): string {
 /** Library-relative path of the open threads note. */
 export function threadsPath(agentFolder: string, project?: string): string {
 	return project ? `${agentFolder}/Projects/${project}/Open threads.md` : `${agentFolder}/Open threads.md`;
+}
+
+/** Library-relative path of the active work note. */
+export function activeWorkPath(agentFolder: string, project?: string): string {
+	return project ? `${agentFolder}/Projects/${project}/Active work.md` : `${agentFolder}/Active work.md`;
 }
 
 /** Library-relative path of the daily log for `date` ("YYYY-MM-DD"). */
@@ -238,12 +244,38 @@ function writeThreads(result: ObserverOutput, ctx: ApplyContext): string | undef
 	return rel;
 }
 
+function renderActive(a: ActiveItem): string {
+	const fields: [string, string | undefined][] = [
+		["Worker", a.worker],
+		["Checkout", a.checkout],
+		["Last SHA", a.sha],
+		["Evidence", a.evidence.length ? a.evidence.join("; ") : undefined],
+		["Next gate", a.next],
+	];
+	return [`- **${a.item}**`, ...fields.filter(([, v]) => v).map(([k, v]) => `  - ${k}: ${v}`)].join("\n");
+}
+
+/**
+ * Rewrite the active work note from the answer's complete list; done items
+ * are left out. As with threads, an empty list never wipes the note: an item
+ * ends by being returned as done.
+ */
+function writeActiveWork(result: ObserverOutput, ctx: ApplyContext): string | undefined {
+	if (result.activeWork.length === 0) return undefined;
+	const rel = activeWorkPath(ctx.agentFolder, ctx.project);
+	const active = result.activeWork.filter(a => a.status === "active");
+	const body = active.length ? active.map(renderActive).join("\n") : "Nothing in flight.";
+	const fm = { kind: "active-work", project: ctx.project, updated: ctx.now.toISOString() };
+	ctx.lib.write(rel, fm, redactSecrets(`# Active work\n\n${body}\n`));
+	return rel;
+}
+
 /**
  * Write one note-taker answer into the library. Returns the library-relative
- * paths written (memories, session note, log, threads), without duplicates.
- * Memory proposals already present (same normalized statement or >= 80% token
- * overlap with an active or candidate memory) are skipped; new ones are
- * recorded as observed candidates with the session entry as source.
+ * paths written (memories, session note, log, threads, active work), without
+ * duplicates. Memory proposals already present (same normalized statement or
+ * >= 80% token overlap with an active or candidate memory) are skipped; new
+ * ones are recorded as observed candidates with the session entry as source.
  */
 export function applyObservation(result: ObserverOutput, ctx: ApplyContext): string[] {
 	const memories = writeMemories(result, ctx);
@@ -253,5 +285,7 @@ export function applyObservation(result: ObserverOutput, ctx: ApplyContext): str
 	if (log) written.push(log);
 	const threads = writeThreads(result, ctx);
 	if (threads) written.push(threads);
+	const active = writeActiveWork(result, ctx);
+	if (active) written.push(active);
 	return [...new Set(written)];
 }

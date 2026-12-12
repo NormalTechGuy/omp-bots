@@ -76,11 +76,17 @@ is internal to omp and may change; the fallback keeps search working if it does.
 
 ## D6. A note-taker writes the library; the agent decides what to remember
 
-A cheap model (Haiku) reads the new part of the conversation while the agent is idle and writes
-the daily log, open threads, a note per session and candidate memories, within a daily spending cap
-(default $2; a real session cost $0.002 per run). It never activates memories. The agent records
-what the owner says with `brain_remember` (active at once). The fold that replaces omp's compaction
-summary is built from these notes without a model call.
+A cheap model (Haiku) reads the new part of the conversation in the background and writes the
+daily log, open threads, the work in flight, a note per session and candidate memories. It runs
+when the agent is idle, while it is busy once enough new conversation has built up, and before
+every batch cut, so the handoff at a cut describes what was trimmed. No spending cap (the owner's
+call, 2026-12-12; a run costs about $0.001–0.003 on Haiku). It never activates memories. The agent
+records what the owner says with `brain_remember` (active at once). The fold that replaces omp's
+compaction summary is built from these notes without a model call.
+
+Measured first: on the live PM, a note-taker that ran only after ten idle minutes never ran in
+six hours of busy work (1,112 requests, 35 cuts), so nothing in the library said what was in
+flight when output was trimmed.
 
 ## D7. Never disturb a running agent
 

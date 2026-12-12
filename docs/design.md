@@ -47,6 +47,7 @@ and the Tern plugin.
     Memory.base                  Obsidian Bases views (core plugin; optional)
     Projects/<project>/Overview.md
     Projects/<project>/Open threads.md
+    Projects/<project>/Active work.md   work in flight: worker, checkout, last SHA, evidence, next gate
     Projects/<project>/Log/<YYYY-MM-DD>.md
     Sessions/<YYYY-MM-DD> <title> (<sid8>).md
   .omp-bots/                     derived, rebuildable, not committed: <agent>.sqlite, state files
@@ -124,11 +125,18 @@ the whole prefix (cache read $0.20/M); a change in the middle re-writes everythi
   (b) when the cache is cold anyway (no request within the cache lifetime). Between cuts the view
   only grows at the end, so the provider cache keeps hitting. A cut itself re-writes most of the
   view (the provider reads only back to its last saved cache entry), hence few, large cuts.
+- A batch cut waits until the note-taker has seen everything it trims (it starts a note-taker run
+  and cuts at the first request after it finishes), at most until twice `batchTokens`.
+- **Handoff**: a cut carries the agent's active work note as the note-taker last wrote it (each
+  item in flight with its worker, checkout, last SHA, evidence and next gate). The view shows it as
+  one message right after the trimmed part, for as long as that cut is the latest. It is stored in
+  the cut record, so it is byte-stable, and it sits where the cut already rewrote the cache, so it
+  costs no extra cache write.
 - Pointers name a recall id: `brain_recall("t:<id>")` returns the original word for word from the
-  session journal.
+  session journal, images included, with each image's sha256 and its file in omp's blob store.
 - **Fold**: when omp decides to compact (stored history past its threshold), `session_before_compact`
-  returns our own compaction: a deterministic summary built from the library (open threads, recent
-  log days, session notes) plus pointers, with no model call. If the library has nothing for the
+  returns our own compaction: a deterministic summary built from the library (active work, open
+  threads, recent log days) plus pointers, with no model call. If the library has nothing for the
   span, omp's own compaction runs.
 - Recall results and live-state notes are appended at the end of the context
   (`before_agent_start` message), never inserted earlier.
@@ -136,12 +144,15 @@ the whole prefix (cache read $0.20/M); a change in the middle re-writes everythi
 
 ## Note-taker
 
-A cheap model (default `@smol`, Haiku) runs when the agent is idle and enough new conversation has
-accumulated, within a daily spending cap. It reads a compact serialization of the new span
-(owner words, agent replies, tool calls by name, short tool output heads) and returns JSON:
-dated observations with priorities, open threads, commitments, items waiting on the owner,
-decisions with reasons, and memory proposals with quotes and source entry ids. It writes the daily
-log, the session note, `Open threads.md` and candidate memory notes, then commits the library.
+A cheap model (default `@smol`, Haiku) runs in the background, one run at a time, with no spending
+cap: before a batch cut (see above), after every step once about four times `minNewTokens` of new
+conversation has built up, and when the agent has been idle for `idleMinutes` with at least
+`minNewTokens` new. It reads a compact serialization of the new span (owner words, agent replies,
+tool calls by name, short tool output heads) and returns JSON: dated observations with priorities,
+open threads, the work in flight, commitments, items waiting on the owner, decisions with reasons,
+and memory proposals with quotes and source entry ids. It writes the daily log, the session note,
+`Open threads.md`, `Active work.md` and candidate memory notes, then commits the library. Spend is
+recorded per day in its state file.
 
 ## Isolation
 

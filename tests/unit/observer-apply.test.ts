@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
-import { applyObservation, findSessionNote, logPath, threadsPath } from "../../src/observer/apply";
+import { activeWorkPath, applyObservation, findSessionNote, logPath, threadsPath } from "../../src/observer/apply";
 import type { ObserverOutput } from "../../src/observer/prompt";
 import { at, memoryStore, tempLibrary } from "./observer-fakes";
 
@@ -15,6 +15,7 @@ function output(over: Partial<ObserverOutput> = {}): ObserverOutput {
 			{ title: "Release notes", status: "open", detail: "Draft started", next: "Send the draft" },
 			{ title: "Changelog wording", status: "waiting-on-owner", detail: "Two options sent" },
 		],
+		activeWork: [],
 		commitments: [{ text: "Send the draft", due: "17:00" }],
 		waitingOnOwner: [{ text: "Pick the changelog wording" }],
 		decisions: [{ text: "Release weekly", why: "smaller changes are easier to review", quote: "ship it every week", entryId: "e1" }],
@@ -125,6 +126,32 @@ describe("applyObservation", () => {
 
 		applyObservation(output({ threads: [] }), ctx);
 		expect(lib.read(threadsPath("PM", "acme-api"))?.body).toBe(threads);
+	});
+
+	test("the active work note lists items in flight with their fields; done items leave it; an empty list keeps it", () => {
+		const { lib, ctx } = setup();
+		const rel = activeWorkPath("PM", "acme-api");
+		const wrote = applyObservation(
+			output({
+				activeWork: [
+					{ item: "#66 citation fix", status: "active", worker: "Fix66", checkout: "/wt/66", sha: "abc1234", evidence: ["ci/401", "shots/a.png"], next: "senior review CLEAR" },
+					{ item: "#52 dedupe", status: "active", evidence: [] },
+				],
+			}),
+			ctx,
+		);
+		expect(wrote).toContain(rel);
+		const first = lib.read(rel);
+		expect(first?.fm).toMatchObject({ kind: "active-work", project: "acme-api" });
+		expect(first?.body).toBe(
+			"# Active work\n\n- **#66 citation fix**\n  - Worker: Fix66\n  - Checkout: /wt/66\n  - Last SHA: abc1234\n  - Evidence: ci/401; shots/a.png\n  - Next gate: senior review CLEAR\n- **#52 dedupe**\n",
+		);
+
+		applyObservation(output({ activeWork: [] }), ctx);
+		expect(lib.read(rel)?.body).toBe(first?.body);
+
+		applyObservation(output({ activeWork: [{ item: "#66 citation fix", status: "done", evidence: [] }, { item: "#52 dedupe", status: "done", evidence: [] }] }), ctx);
+		expect(lib.read(rel)?.body).toBe("# Active work\n\nNothing in flight.\n");
 	});
 
 	test("memory proposals become observed candidates, deduplicated against existing memories", () => {

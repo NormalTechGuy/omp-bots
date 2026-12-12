@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { decideCut, latestCut, messageChars, projectView } from "../../src/context/view";
-import { type ContextSettings, CUT_ENTRY_TYPE, type CutRecord, DEFAULT_CONTEXT, type Msg, type SessionEntryLike } from "../../src/core/types";
+import { type ContextSettings, CUT_ENTRY_TYPE, type CutRecord, DEFAULT_CONTEXT, HANDOFF_TYPE, type Msg, type SessionEntryLike } from "../../src/core/types";
 import { Conversation, filler, keepStartOf } from "./context-conversation";
 
 const S: ContextSettings = { ...DEFAULT_CONTEXT, keepTurns: 2, minMaskChars: 400, argMaxChars: 600, charsPerToken: 2, batchTokens: 2_000 };
@@ -139,7 +139,7 @@ describe("projectView", () => {
 		]);
 	});
 
-	test("images in aged tool results are dropped and counted, even when the text is short", () => {
+	test("images in aged tool results become a pointer that says recall returns them, even when the text is short", () => {
 		const c = new Conversation();
 		c.user("look");
 		const a = c.call("read", { path: "a.png" });
@@ -157,8 +157,58 @@ describe("projectView", () => {
 		expect(two).toContain("output, 1 image, seen");
 		for (const t of [one, two]) {
 			expect(t).not.toContain("<image>");
-			expect(t).toContain("images are not kept");
+			expect(t).toContain("images included");
 		}
+	});
+
+	test("a cut's handoff sits right after the aged region, and the view still only grows at the end", () => {
+		const c = rich(4);
+		const cut: CutRecord = { ...cutBefore(c.messages, S.keepTurns), handoff: "Active work: #66 on abc1234" };
+		const handoffAt = (ms: readonly Msg[]) => ms.findIndex(m => m.role === "custom" && m.customType === HANDOFF_TYPE);
+		let prev = projectView(c.messages, cut, S);
+		const at = handoffAt(prev.messages);
+		expect(at).toBe(c.messages.findIndex(m => (m.timestamp ?? 0) > cut.throughTs));
+		expect(prev.messages[at]).toEqual({ role: "custom", customType: HANDOFF_TYPE, content: "Active work: #66 on abc1234", display: false, timestamp: cut.throughTs });
+		expect(prev.messages).toHaveLength(c.messages.length + 1);
+		for (let request = 1; request <= 6; request++) {
+			if (request % 2 === 0) c.turn(3000);
+			else {
+				const call = c.call("bash", { command: `step ${request}` });
+				c.assistant([call]);
+				c.result(call, filler(`step-out${request}`, 2500));
+			}
+			const view = projectView(c.messages, cut, S);
+			expect(json(view.messages).slice(0, prev.messages.length)).toEqual(json(prev.messages));
+			expect(handoffAt(view.messages)).toBe(at);
+			prev = view;
+		}
+		expect(projectView(c.messages, { ...cut, handoff: undefined }, S).messages).toHaveLength(c.messages.length);
+	});
+
+	test("a handoff never separates a tool call from its results", () => {
+		const c = new Conversation();
+		c.turn(2000);
+		c.user("next");
+		const a = c.call("bash", { command: "one" });
+		const b = c.call("bash", { command: "two" });
+		const call = c.assistant([a, b]);
+		c.result(a, filler("one", 1000));
+		c.result(b, filler("two", 1000));
+		c.turn(2000);
+		c.turn(2000);
+		const cut: CutRecord = { v: 1, throughTs: call.timestamp, at: 0, reason: "manual", handoff: "notes" };
+		const view = projectView(c.messages, cut, S).messages;
+		const at = view.findIndex(m => m.role === "custom" && m.customType === HANDOFF_TYPE);
+		expect(view[at - 1]?.role).toBe("toolResult");
+		expect(view[at - 2]?.role).toBe("toolResult");
+		expect(view[at - 3]?.timestamp).toBe(call.timestamp);
+		expect(view[at + 1]?.role).toBe("user");
+	});
+
+	test("no handoff when nothing is aged", () => {
+		const c = rich(3);
+		const before: CutRecord = { v: 1, throughTs: (c.messages[0]?.timestamp ?? 0) - 1, at: 0, reason: "manual", handoff: "notes" };
+		expect(projectView(c.messages, before, S).messages).toEqual(c.messages);
 	});
 
 	test("long tool-call argument strings are shortened at any depth, keeping the call's shape", () => {
