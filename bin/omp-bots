@@ -11,6 +11,7 @@
 #   omp-bots use PROJECT [--agent A]       # make PROJECT the one `run` opens by default
 #   omp-bots render   [--agent A]          # write the profile's identity file from the template and the agent's SOUL
 #   omp-bots doctor   [--agent A]
+#   omp-bots tern-plugin DIR               # a copy of the Tern plugin for the phone or another machine, in DIR/omp-bots
 #
 # Exit codes: 0 ok, 1 error, 2 bad arguments, 3 already running.
 set -euo pipefail
@@ -31,9 +32,9 @@ need flock
 jq -e '.agents | type == "object"' "$CONFIG" >/dev/null 2>&1 || die "$CONFIG is not valid JSON with an \"agents\" object"
 
 cmd=run
-case "${1:-}" in run|status|sessions|projects|use|render|doctor) cmd=$1; shift ;; esac
+case "${1:-}" in run|status|sessions|projects|use|render|doctor|tern-plugin) cmd=$1; shift ;; esac
 
-agent="" project="" json=0 new=0 restore="" resume=""
+agent="" project="" json=0 new=0 restore="" resume="" out=""
 extra=()
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -48,10 +49,37 @@ while [ $# -gt 0 ]; do
 	--resume) resume=$2; shift 2 ;;
 	--) shift; extra=("$@"); break ;;
 	-*) die "unknown argument: $1" 2 ;;
-	*) { [ "$cmd" = use ] && [ -z "$project" ]; } || die "unknown argument: $1" 2; project=$1; shift ;;
+	*)
+		if [ "$cmd" = use ] && [ -z "$project" ]; then project=$1
+		elif [ "$cmd" = tern-plugin ] && [ -z "$out" ]; then out=$1
+		else die "unknown argument: $1" 2; fi
+		shift ;;
 	esac
 done
 [ -z "$restore" ] || [ -z "$resume" ] || die "--restore and --resume exclude each other" 2
+
+# A copy of the Tern plugin for windows that cannot read this config (Tern on
+# the phone, another machine attached to this host), with the agents it offers
+# in agents.luau: ids, labels, shortcuts and project names, no paths.
+if [ "$cmd" = tern-plugin ]; then
+	[ -n "$out" ] || die "tern-plugin needs a directory: omp-bots tern-plugin DIR" 2
+	src="$SHARE/tern-plugin"
+	[ -f "$src/plugin.toml" ] || die "no Tern plugin at $src (run install.sh)"
+	dest="$(absolute "$out")/omp-bots"
+	mkdir -p "$dest"
+	cp -R "$src/." "$dest/"
+	jq -r '
+		def lua: "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"") | gsub("\n"; "\\n") | gsub("[[:cntrl:]]"; "")) + "\"";
+		def list(f): "{" + (map(f) | join(", ")) + "}";
+		"-- Written by `omp-bots tern-plugin` from the host'"'"'s omp-bots config: the agents\n-- this plugin offers where it cannot read that config.\nreturn {\n"
+		+ ([.agents | to_entries[] | select(.key | test("^[a-z][a-z0-9-]*$"))
+			| "\t{ id = \(.key | lua), name = \((.value.tern.label // .value.name // .key) | lua), keys = \((.value.tern.keys // []) | list(lua)), projects = \((.value.projects // {}) | keys | list(lua)), defaultProject = \(if .value.defaultProject then (.value.defaultProject | lua) else "nil" end) },\n"]
+			| join(""))
+		+ "}"
+	' "$CONFIG" > "$dest/agents.luau"
+	echo "$dest"
+	exit 0
+fi
 
 cfg() { jq -r --arg a "$agent" "$1" "$CONFIG"; }
 agent=${agent:-$(jq -r '.defaultAgent // (.agents | keys[0]) // empty' "$CONFIG")}

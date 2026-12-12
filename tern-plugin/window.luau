@@ -11,9 +11,10 @@
 -- After a Tern restart, Tern itself reruns that command with `--restore`.
 --
 -- Agents and projects come from ~/.config/omp-bots/config.json when this window
--- runs on the machine that hosts them; elsewhere (a laptop attached to the
--- host, the phone) the plugin falls back to the `pm` agent and lets the
--- launcher on the host pick the project.
+-- runs on the machine that hosts them. Elsewhere (the phone, a laptop attached
+-- to the host) they come from `agents.luau` beside this file, which
+-- `omp-bots tern-plugin DIR` writes into a copy of the plugin, else the `pm`
+-- agent; the launcher on the host picks the project.
 
 local HOME = tern.getenv("HOME") or ""
 local CONFIG_PATH = (tern.getenv("XDG_CONFIG_HOME") or (HOME .. "/.config")) .. "/omp-bots/config.json"
@@ -42,6 +43,29 @@ local function read_config(): any
 	return if okJson then cfg else nil
 end
 
+-- The agents listed in `agents.luau` (see the top of this file), or none.
+local function packaged_agents(): { AgentCfg }
+	local list: { AgentCfg } = {}
+	local ok, mod = pcall(function()
+		return require("./agents")
+	end)
+	if not ok or type(mod) ~= "table" then
+		return list
+	end
+	for _, a in mod do
+		if type(a) == "table" and type(a.id) == "string" and string.match(a.id, "^[a-z][a-z0-9%-]*$") then
+			table.insert(list, {
+				id = a.id,
+				name = if type(a.name) == "string" then a.name else a.id,
+				keys = a.keys,
+				projects = if type(a.projects) == "table" then a.projects else {},
+				defaultProject = a.defaultProject,
+			})
+		end
+	end
+	return list
+end
+
 local function load_agents(): { AgentCfg }
 	local list: { AgentCfg } = {}
 	local cfg = read_config()
@@ -63,13 +87,16 @@ local function load_agents(): { AgentCfg }
 				})
 			end
 		end
-		table.sort(list, function(x, y)
-			return x.id < y.id
-		end)
+	end
+	if #list == 0 then
+		list = packaged_agents()
 	end
 	if #list == 0 then
 		list = { { id = "pm", name = "PM", keys = { "ctrl+alt+p" }, projects = {}, defaultProject = nil } }
 	end
+	table.sort(list, function(x, y)
+		return x.id < y.id
+	end)
 	return list
 end
 

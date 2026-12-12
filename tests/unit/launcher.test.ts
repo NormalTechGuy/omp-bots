@@ -237,3 +237,26 @@ describe("omp-bots render", () => {
 		expect(res.stderr).toContain(`no identity template at ${path.join(fx.share, "agents", "pm", "APPEND_SYSTEM.md.tpl")}`);
 	});
 });
+
+describe("omp-bots tern-plugin", () => {
+	test("copies the plugin with its agents as a Luau module: labels escaped, no paths", () => {
+		fx = makeFixture();
+		const cfg = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+		cfg.agents.pm.tern = { label: 'PM "v2" \\ new\nline', keys: ["ctrl+alt+shift+p"] };
+		fs.writeFileSync(fx.config, JSON.stringify(cfg));
+		const res = launcher(fx, ["tern-plugin", path.join(fx.root, "phone")], { OMP_BOTS_SHARE: REPO });
+		expect(res.status).toBe(0);
+		const dest = path.join(fx.root, "phone", "omp-bots");
+		expect(res.stdout.trim()).toBe(dest);
+		for (const f of ["plugin.toml", "window.luau"]) {
+			expect(fs.readFileSync(path.join(dest, f), "utf8")).toBe(fs.readFileSync(path.join(REPO, "tern-plugin", f), "utf8"));
+		}
+		const agents = fs.readFileSync(path.join(dest, "agents.luau"), "utf8");
+		expect(agents.split("\n").filter(l => l.includes("{ id"))).toEqual([
+			'\t{ id = "pm", name = "PM \\"v2\\" \\\\ new\\nline", keys = {"ctrl+alt+shift+p"}, projects = {"alpha", "beta"}, defaultProject = "alpha" },',
+		]);
+		expect(agents).toStartWith("-- Written by `omp-bots tern-plugin`");
+		expect(agents).toEndWith("\n}\n");
+		expect(agents).not.toContain(fx.root);
+	});
+});

@@ -103,6 +103,11 @@ login`), and set the same `GLAB_CONFIG_DIR` under the agent's `env`. `omp-bots d
 - **Switch project**: palette **PM: switch project…**. Each project has its own conversation;
   memories marked for all projects apply everywhere.
 - Hover the button for status (● working, ? waiting for you, ○ not running) and actions.
+- **On the phone** (or another machine attached to the host): run `omp-bots tern-plugin DIR` on the
+  host. It writes a copy of the plugin to `DIR/omp-bots` with your agents' labels, shortcuts and
+  project names (no paths) in `agents.luau`, since Tern there cannot read the host's config. Copy
+  that folder into Tern's plugins folder there (iPhone: Files › On My iPhone › Tern › Plugins)
+  and reload plugins. The button then opens the agent on the host.
 
 From any shell:
 
@@ -118,6 +123,7 @@ From any shell:
 | `omp-bots use PROJECT` | Make PROJECT the one that opens by default |
 | `omp-bots render` | Rewrite the identity from the template now |
 | `omp-bots doctor` | Check the installation |
+| `omp-bots tern-plugin DIR` | Write a copy of the Tern plugin for the phone or another machine to `DIR/omp-bots` |
 
 Only one copy runs per agent and project: a second `run` exits with status 3 and tells you so.
 
