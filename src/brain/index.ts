@@ -11,7 +11,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type Embedder, type Hit, MEMORY_KINDS, MEMORY_STATES, type SearchQuery, type Unit, type UnitDraft, type UnitSource } from "../core/types";
+import { type BrainExperiments, type Embedder, type Hit, MEMORY_KINDS, MEMORY_STATES, type SearchQuery, type Unit, type UnitDraft, type UnitSource } from "../core/types";
 import { wikiTarget } from "../library/frontmatter";
 import { queryTerms, trigramMatch, wordsMatch } from "./tokenize";
 
@@ -309,6 +309,7 @@ export class BrainIndex {
 	readonly #embedder: Embedder | null;
 	readonly #queryEmbedMs: number;
 	readonly #minSimilarity: number;
+	readonly #experiments: BrainExperiments | undefined;
 	readonly #queue = new Map<number, EmbedJob>();
 	#draining: Promise<void> | undefined;
 	#embedFailedAt = 0;
@@ -320,8 +321,9 @@ export class BrainIndex {
 	 * written with another schema version is dropped and rebuilt empty.
 	 * `queryEmbedMs` bounds the wait for the query vector (default 4 s);
 	 * `minSimilarity`: vector candidates at or below this cosine are ignored (default 0.4).
+	 * `experiments`: research flag groups for every search (absent = production; a query's own replace them).
 	 */
-	constructor(opts: { dbPath: string; embedder?: Embedder | null; queryEmbedMs?: number; minSimilarity?: number }) {
+	constructor(opts: { dbPath: string; embedder?: Embedder | null; queryEmbedMs?: number; minSimilarity?: number; experiments?: BrainExperiments }) {
 		fs.mkdirSync(path.dirname(opts.dbPath), { recursive: true, mode: 0o700 });
 		fs.closeSync(fs.openSync(opts.dbPath, "a", 0o600));
 		fs.chmodSync(opts.dbPath, 0o600);
@@ -329,6 +331,7 @@ export class BrainIndex {
 		this.#embedder = opts.embedder ?? null;
 		this.#queryEmbedMs = opts.queryEmbedMs ?? DEFAULT_QUERY_EMBED_MS;
 		this.#minSimilarity = opts.minSimilarity ?? DEFAULT_MIN_SIMILARITY;
+		this.#experiments = opts.experiments;
 		this.#db.run("PRAGMA journal_mode = WAL");
 		this.#db.run("PRAGMA synchronous = NORMAL");
 		this.#db.run("PRAGMA busy_timeout = 5000");
@@ -615,6 +618,7 @@ export class BrainIndex {
 	 */
 	async search(q: SearchQuery): Promise<Hit[]> {
 		if (this.#closed) return [];
+		const ex = q.experiments ?? this.#experiments;
 		const limit = Math.max(1, Math.floor(q.limit ?? DEFAULT_LIMIT));
 		const depth = Math.max(50, limit * 4);
 		const { words, idents } = queryTerms(q.text);
@@ -623,7 +627,7 @@ export class BrainIndex {
 		if (wm) lists.push({ via: "keyword", rowids: this.#ftsList("fts_words", wm, q, depth) });
 		const tm = trigramMatch(idents);
 		if (tm) lists.push({ via: "keyword", rowids: this.#ftsList("fts_tri", tm, q, depth) });
-		const vec = await this.#vectorList(q, depth);
+		const vec = await this.#vectorList(q, depth, q.auto === true || ex !== undefined);
 		if (this.#closed) return [];
 		if (vec.rowids.length) lists.push({ via: "vector", rowids: vec.rowids });
 
@@ -756,10 +760,10 @@ export class BrainIndex {
 
 	/**
 	 * Eligible units above the similarity floor, most similar first (at most
-	 * `depth`, ties completed), and for automatic recall (`q.auto`) the cosine of
-	 * every unit above the floor.
+	 * `depth`, ties completed); with `withCosine` also the cosine of every unit
+	 * above the floor and the normalized query vector (automatic recall and experiments).
 	 */
-	async #vectorList(q: SearchQuery, depth: number): Promise<{ rowids: number[]; cosine?: Map<number, number> }> {
+	async #vectorList(q: SearchQuery, depth: number, withCosine: boolean): Promise<{ rowids: number[]; cosine?: Map<number, number>; query?: Float32Array }> {
 		const embedder = this.#embedder;
 		if (!embedder || !q.text.trim()) return { rowids: [] };
 		const { promise: timeout, resolve } = Promise.withResolvers<null>();
@@ -789,7 +793,7 @@ export class BrainIndex {
 			if (row && eligible(row, q)) picked.push({ rowid, id: row.id, score });
 		}
 		picked.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-		return { rowids: picked.slice(0, depth).map(p => p.rowid), ...(q.auto ? { cosine: new Map(scored) } : {}) };
+		return { rowids: picked.slice(0, depth).map(p => p.rowid), ...(withCosine ? { cosine: new Map(scored), query: qv } : {}) };
 	}
 
 	/**

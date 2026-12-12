@@ -387,6 +387,10 @@ export interface SearchQuery {
 	 * are not followed.
 	 */
 	auto?: boolean;
+	/** The query's time (ISO), used by research experiments (temporal windows, recency); production ignores it. */
+	now?: string;
+	/** Research experiments for this query, replacing the index's own (`BrainIndex` option `experiments`). */
+	experiments?: BrainExperiments;
 }
 
 /** What the brain needs from the library (implemented by `Library` in src/library/notes.ts). */
@@ -417,6 +421,86 @@ export interface BundleItem {
 	/** The memory's supporting document changed since it was written. */
 	stale?: boolean;
 	via: Hit["via"];
+}
+
+// ---------------------------------------------------------------------------
+// Research experiments (absent = production behaviour, byte for byte)
+// ---------------------------------------------------------------------------
+
+/**
+ * Experiment flag groups of the Hindsight research (one group per mechanism).
+ * Every field is optional; an absent group leaves search exactly as in production.
+ */
+export interface BrainExperiments {
+	rerank?: RerankExperiment;
+	temporal?: TemporalExperiment;
+	graph?: GraphExperiment;
+}
+
+/** A cross-encoder scoring (query, document) pairs. */
+export interface Reranker {
+	readonly model: string;
+	/** Relevance probabilities in [0, 1], in input order; rejects when the model is unavailable. */
+	score(query: string, docs: string[]): Promise<number[]>;
+}
+
+/** What a reranked search did (logged by the caller; the search result itself never says). */
+export interface RerankEvent {
+	mode: "manual" | "auto";
+	/** Pairs scored; 0 when nothing was eligible. */
+	scored: number;
+	ms: number;
+	/** Set when the reranker failed or timed out and the search ran the production path. */
+	fallback?: "error" | "timeout";
+	error?: string;
+}
+
+/** M1 (manual search) and M2 (automatic recall gate). */
+export interface RerankExperiment {
+	reranker: Reranker;
+	/** Full text of a unit (the index stores none); undefined leaves the unit with an empty document. */
+	text(unit: Unit): string | undefined;
+	/** M1: fused units scored in manual search; 0 or absent = manual search unchanged. */
+	candidates?: number;
+	/** Prefix each document with `[Date: <Month D, YYYY> (<YYYY-MM-DD>)] ` from the unit's time. */
+	datePrefix?: boolean;
+	/** Longest wait for the scores before the production path runs (default 2,000 ms). */
+	timeoutMs?: number;
+	/** M2: automatic recall gated by the reranker; absent = automatic recall unchanged. */
+	auto?: {
+		/** `replace`: p ≥ threshold; `and`: p ≥ threshold and today's absolute floor. */
+		mode: "replace" | "and";
+		threshold: number;
+		/** Fused candidates scored (default 40). */
+		candidates?: number;
+		/** Candidate floor: cosine at least this (default 0.45)… */
+		minCosine?: number;
+		/** …or idf keyword share at least this (default 0.5). */
+		minShare?: number;
+	};
+	onEvent?(e: RerankEvent): void;
+}
+
+/** M3 (design v2 §2): parts toggled one at a time. */
+export interface TemporalExperiment {
+	/** T-arm: units with mention time in the parsed window as one more RRF list. */
+	arm?: boolean;
+	/** T-arm cosine floor (grid 0.1, 0.3). */
+	minCos?: number;
+	/** T-prox: score × (1 + 0.2·(prox − 0.5)). */
+	prox?: boolean;
+	/** T-rec: recency multiplier with this decay; absent = off. */
+	recency?: "linear-365d" | "exp-30d";
+}
+
+/** M4 (design v2 §2): parts toggled one at a time. */
+export interface GraphExperiment {
+	ent?: boolean;
+	adj?: boolean;
+	sem?: boolean;
+	typed?: boolean;
+	/** Graph-arm seed cosine floor (grid 0.3, 0.5). */
+	seedMinCos?: number;
 }
 
 export interface Embedder {
