@@ -131,6 +131,13 @@ const shared: Embedder = { model: cache.model, embed: (t, r) => cache.embed(t, r
 const splits = JSON.parse(fs.readFileSync(assertPrivate(`${ARM}/splits.json`), "utf8")) as { dev: string[] };
 const queries = new Map(jsonl<D1Query>(`${ARM}/queries.jsonl`).map(q => [q.queryId, q]));
 const spec = getArm("A");
+/**
+ * Authority setup (Delta 2 item 6): LongMemEval haystacks hold only owner and
+ * agent session turns of one synthetic user; there are no memory notes (so no
+ * owner decisions to overlay and nothing inferred to check for conflicts) and
+ * no project docs or library versions.
+ */
+const LME_AUTHORITY = { notApplicable: "LongMemEval: session turns only; no memory notes, owner decisions, inferred items, project docs or library versions" };
 const work = ensurePrivateDir(path.join(OUT, `${label}-work`));
 
 const sampler = startSampler({ out: path.join(OUT, `${label}.samples.jsonl`), cgroup: userCgroupDir(`${unit}.service`), intervalMs: 500 });
@@ -162,7 +169,7 @@ for (const [i, qtok] of splits.dev.slice(0, questions).entries()) {
 		const rq: RecallQuery = { queryId: qtok, text: q.text, project: q.project, now: q.now, mode, budgetBytes: mode === "auto" ? 2400 : 12000, limit: mode === "auto" ? 8 : 12 };
 		events = [];
 		const t = performance.now();
-		const rec = await answerQuery(arm, spec, index, rq, { timeoutMs: 60_000 });
+		const rec = await answerQuery(arm, spec, index, rq, { authority: LME_AUTHORITY, timeoutMs: 60_000 });
 		const ms = performance.now() - t;
 		records.push({
 			i,
