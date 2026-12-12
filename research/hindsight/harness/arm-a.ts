@@ -31,7 +31,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BrainIndex } from "../../../src/brain/index";
-import type { Embedder, MemoryBasis, SearchQuery, UnitDraft } from "../../../src/core/types";
+import type { BrainExperiments, Embedder, MemoryBasis, SearchQuery, UnitDraft } from "../../../src/core/types";
 import { OmpWorkerEmbedder } from "../../../src/embed/omp-worker";
 import { assertPrivate, ensurePrivateDir, privateRoot, writePrivate } from "../tools/paths";
 import { registerArm } from "./arm";
@@ -58,6 +58,22 @@ export interface ProductionArmOptions {
 	overfetch: boolean;
 	/** Query-embedding wait (ms); production 4 s, research runs use a long wait so a slow worker never changes results. */
 	queryEmbedMs?: number;
+	/**
+	 * Research experiments for every search (B arms); absent = production. A
+	 * rerank group's `text` is replaced by the arm's own unit text. Queries then
+	 * carry `now`.
+	 */
+	experiments?: BrainExperiments;
+}
+
+/** Experiment settings for the run manifest (functions and model objects as names). */
+export function describeExperiments(ex: BrainExperiments): Record<string, unknown> {
+	const out: Record<string, unknown> = { ...ex };
+	if (ex.rerank) {
+		const { reranker, text: _text, onEvent: _onEvent, ...rest } = ex.rerank;
+		out.rerank = { model: reranker.model, ...rest };
+	}
+	return out;
 }
 
 type Cap = "tool" | "custom" | "none";
@@ -146,7 +162,7 @@ export class ProductionArm implements MemoryArm {
 	constructor(o: ProductionArmOptions) {
 		this.#o = o;
 		this.id = o.id;
-		this.config = { caps: o.caps ?? null, overfetch: o.overfetch, embedder: o.embedder?.model ?? null };
+		this.config = { caps: o.caps ?? null, overfetch: o.overfetch, embedder: o.embedder?.model ?? null, ...(o.experiments ? { experiments: describeExperiments(o.experiments) } : {}) };
 		const dir = ensurePrivateDir(o.dir);
 		this.#dbPath = path.join(dir, "index.sqlite");
 		this.#store = new Database(assertPrivate(path.join(dir, "items.sqlite")), { create: true, strict: true });
@@ -155,7 +171,15 @@ export class ProductionArm implements MemoryArm {
 	}
 
 	#open(): BrainIndex {
-		return new BrainIndex({ dbPath: this.#dbPath, embedder: keepOpen(this.#o.embedder), queryEmbedMs: this.#o.queryEmbedMs ?? 600_000 });
+		const ex = this.#o.experiments;
+		// The reranker reads the unit's indexed text (caps applied) from the live items, as the bundle does.
+		const experiments: BrainExperiments | undefined = ex?.rerank ? { ...ex, rerank: { ...ex.rerank, text: u => this.#unitText(u.id, u.path) } } : ex;
+		return new BrainIndex({ dbPath: this.#dbPath, embedder: keepOpen(this.#o.embedder), queryEmbedMs: this.#o.queryEmbedMs ?? 600_000, ...(experiments ? { experiments } : {}) });
+	}
+
+	#unitText(id: string, unitPath: string): string | undefined {
+		const it = this.#live.get(id);
+		return it ? this.#draft(it, id, unitPath).text : undefined;
 	}
 
 	get index(): BrainIndex {
@@ -243,6 +267,7 @@ export class ProductionArm implements MemoryArm {
 		const round = this.#o.overfetch ? overfetchRound : 0;
 		const limit = Math.max(1, Math.floor(q.limit));
 		const sq: SearchQuery = { text: q.text, project: q.project, limit: (limit + SPARE_HITS) * 2 ** round };
+		if (this.#o.experiments) sq.now = q.now;
 		if (q.mode === "auto") sq.auto = true;
 		if (q.exclude) {
 			sq.excludeSessionId = q.exclude.sessionId;
