@@ -113,6 +113,12 @@ export interface RecallQuery {
 	limit: number;
 	/** Keys in the conversation's view (item ids, canonical keys or aliases). */
 	visibleKeys?: string[];
+	/**
+	 * Production's own-conversation exclusion (SearchQuery.excludeSessionId /
+	 * excludeSessionSince), applied by A/B arms "as today" (§9.3); the resolver
+	 * applies `visibleKeys` to every arm.
+	 */
+	exclude?: { sessionId: string; since?: string };
 }
 
 export type AuthorityClass = "owner" | "record" | "inferred";
@@ -213,6 +219,8 @@ export interface ResolverCounts {
 	conflict_drop: number;
 	duplicate_drop: number;
 	overlay_added: number;
+	/** Manual mode: owner memories added because an included inferred item contradicts them (§3.3 step 6). */
+	conflict_owner_added: number;
 }
 
 export interface StageTimings {

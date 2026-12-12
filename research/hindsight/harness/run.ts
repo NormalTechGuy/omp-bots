@@ -8,7 +8,7 @@
  */
 
 import type { ArmSpec } from "./arm";
-import { emptyCounts, type OwnerOverlay, type ResolvedCandidate, resolve } from "./authority";
+import { emptyCounts, type OwnerOverlay, type ResolvedCandidate, type ResolveOptions, resolve } from "./authority";
 import { type RunManifest, RunWriter, sha256Json } from "./manifest";
 import { QUERY_CHARS, type Rendered, renderBundle } from "./render";
 import { Replay, TimelineIndex } from "./replay";
@@ -25,6 +25,8 @@ export interface RunOptions {
 	split: string;
 	variant: string;
 	overlay?: OwnerOverlay;
+	/** Fixed conflict check (§3.3 step 6). */
+	conflict?: ResolveOptions["conflict"];
 	/** Per-query recall timeout (ms); default 60 s. */
 	timeoutMs?: number;
 	snapshotEvery?: number;
@@ -44,7 +46,7 @@ function withTimeout<T>(p: Promise<T>, msLimit: number, what: string): Promise<T
 }
 
 /** One query against an arm whose state is already at `q.now`. */
-export async function answerQuery(arm: MemoryArm, spec: ArmSpec, index: TimelineIndex, q: RecallQuery, opts: { overlay?: OwnerOverlay; timeoutMs?: number; runId?: string } = {}): Promise<QueryRecord> {
+export async function answerQuery(arm: MemoryArm, spec: ArmSpec, index: TimelineIndex, q: RecallQuery, opts: { overlay?: OwnerOverlay; conflict?: ResolveOptions["conflict"]; timeoutMs?: number; runId?: string } = {}): Promise<QueryRecord> {
 	const queryTruncated = q.text.length > QUERY_CHARS;
 	const query: RecallQuery = queryTruncated ? { ...q, text: q.text.slice(0, QUERY_CHARS) } : q;
 	const timings = { ingestMs: 0, settleMs: 0, candidatesMs: 0, resolveMs: 0, renderMs: 0 };
@@ -64,7 +66,7 @@ export async function answerQuery(arm: MemoryArm, spec: ArmSpec, index: Timeline
 			t0 = performance.now();
 			let resolved: ResolvedCandidate[];
 			if (spec.resolver) {
-				const r = await resolve(cands, query, { view: index, ...(opts.overlay ? { overlay: opts.overlay } : {}) });
+				const r = await resolve(cands, query, { view: index, ...(opts.overlay ? { overlay: opts.overlay } : {}), ...(opts.conflict ? { conflict: opts.conflict } : {}) });
 				resolved = r.items;
 				counts = r.counts;
 			} else resolved = cands.map(c => ({ ...c, cls: "record" as const }));
@@ -128,7 +130,7 @@ export async function runArm(o: RunOptions): Promise<RunManifest> {
 			const before = { ingest: replay.stats.ingestMs, settle: replay.stats.settleMs };
 			await replay.advanceTo(q.now);
 			const t0 = performance.now();
-			const rec = await answerQuery(arm, o.spec, index, q, { ...(o.overlay ? { overlay: o.overlay } : {}), ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}), runId: m.runId });
+			const rec = await answerQuery(arm, o.spec, index, q, { ...(o.overlay ? { overlay: o.overlay } : {}), ...(o.conflict ? { conflict: o.conflict } : {}), ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}), runId: m.runId });
 			m.timings.queryMs += performance.now() - t0;
 			rec.timings.ingestMs = replay.stats.ingestMs - before.ingest;
 			rec.timings.settleMs = replay.stats.settleMs - before.settle;

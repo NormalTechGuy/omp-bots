@@ -1,18 +1,31 @@
 /**
- * Authority resolver, skeleton (design v2 §3.3). Applied by the runner to
- * every arm except `A.prod` and `C.native`.
+ * Authority resolver (design v2 §3.3). Applied by the runner to every arm
+ * except `A.prod` and `C.native`.
  *
- * Implemented here: lineage resolution against the as-of source view (step 1),
- * availability and visibility (step 2), lifecycle, scope and successor
- * substitution (step 3), classes (step 4), owner-overlay placement (step 5:
- * the lookup itself is injected; package 1g supplies the frozen embedding /
- * keyword lookup), order, conflict handling and labels (step 6). Rendering
- * (step 7) is `render.ts`.
+ * Steps: lineage resolution against the as-of source view (1), availability
+ * and visibility (2), lifecycle, scope and successor substitution (3),
+ * classes (4), owner overlay first (5; the frozen lookup is
+ * `overlay.ts` OwnerOverlayLookup), order, conflict handling and labels (6;
+ * the fixed ingest-time conflict check is `conflict.ts` ConflictCheck).
+ * Rendering (step 7) is `render.ts`.
+ *
+ * Conflicts (step 6): an inferred item is conflicting when its arm flagged it
+ * (`conflictsWith`, the B.cons guard) or the fixed check judged it to
+ * contradict a current owner memory in the query's scope. The check runs over
+ * every current owner memory in scope, not only the owner items the bundle
+ * already holds: otherwise a contradiction the overlay and the arm both miss
+ * (low similarity, more than three decoys) would reach an automatic bundle
+ * without its owner rule (§5.5 override c). Auto mode drops the conflicting
+ * item; manual mode labels it `conflicts with owner decision <ref>` and, when
+ * the bundle lacks that owner memory, adds it to the owner block
+ * (`conflict_owner_added`), so the owner rule always ranks above it.
  *
  * Fail closed: any lineage source that is unknown, partially resolvable, or
  * known only in a version that is not available at `now` drops the candidate.
  */
 
+import type { ConflictCheck } from "./conflict";
+import type { OwnerMemories } from "./overlay";
 import type { AuthorityClass, Candidate, HistoryItem, RecallQuery, ResolverCounts } from "./types";
 
 /** A source as of a query's `now`. */
@@ -47,6 +60,8 @@ export interface ResolvedCandidate extends Candidate {
 export interface ResolveOptions {
 	view: SourceView;
 	overlay?: OwnerOverlay;
+	/** The fixed conflict check and the owner memories it checks against (§3.3 step 6). */
+	conflict?: { check: ConflictCheck; owners: OwnerMemories };
 	/** Successor hops followed for superseded memories (production: 3). */
 	successorHops?: number;
 }
@@ -63,6 +78,7 @@ export function emptyCounts(): ResolverCounts {
 		conflict_drop: 0,
 		duplicate_drop: 0,
 		overlay_added: 0,
+		conflict_owner_added: 0,
 	};
 }
 
@@ -179,18 +195,10 @@ export async function resolve(arm: readonly Candidate[], q: RecallQuery, opts: R
 			counts.duplicate_drop++;
 			return false;
 		}
-		const cls = classify(c.type, sources);
-		const r: ResolvedCandidate = { ...c, cls };
-		if (cls === "inferred" && c.conflictsWith) {
-			if (q.mode === "auto") {
-				counts.conflict_drop++;
-				return false;
-			}
-			r.conflictLabel = `conflicts with owner decision ${c.conflictsWith}`;
-		}
+		const r: ResolvedCandidate = { ...c, cls: classify(c.type, sources) };
 		seenRefs.add(c.ref);
 		if (single !== undefined) seenSingle.add(single);
-		if (target === "overlay" || cls === "owner") owner.push(r);
+		if (target === "overlay" || r.cls === "owner") owner.push(r);
 		else rest.push(r);
 		return true;
 	};
@@ -225,5 +233,36 @@ export async function resolve(arm: readonly Candidate[], q: RecallQuery, opts: R
 		}
 		accept(cand, chk.sources, "arm");
 	}
-	return { items: [...owner, ...rest], counts };
+
+	// Step 6: conflicting inferred items (arm flag or the fixed check).
+	const pool = opts.conflict ? opts.conflict.owners.current(q, opts.view) : [];
+	const included = (id: string) => owner.some(o => o.ref === id || o.lineage.some(l => opts.view.at(l.source, q.now)?.id === id));
+	pool.sort((a, b) => Number(included(b.id)) - Number(included(a.id)));
+	const kept: ResolvedCandidate[] = [];
+	for (const r of rest) {
+		let hits: string[] = [];
+		if (r.cls === "inferred") {
+			if (r.conflictsWith) hits = [r.conflictsWith];
+			else if (opts.conflict && pool.length) hits = await opts.conflict.check.contradicted({ title: r.label, text: r.text }, pool);
+		}
+		if (hits.length === 0) {
+			kept.push(r);
+			continue;
+		}
+		if (q.mode === "auto") {
+			counts.conflict_drop++;
+			continue;
+		}
+		const target = hits.find(included) ?? (hits[0] as string);
+		if (!included(target)) {
+			const s = opts.view.at(target, q.now);
+			if (s?.current && !s.removed) {
+				const c = memoryCandidate(s.current, ["conflict"]);
+				const chk = check(c, q, opts.view, visible);
+				if (chk.ok && classify(c.type, chk.sources) === "owner" && accept(c, chk.sources, "overlay")) counts.conflict_owner_added++;
+			}
+		}
+		kept.push({ ...r, conflictsWith: target, conflictLabel: `conflicts with owner decision ${target}` });
+	}
+	return { items: [...owner, ...kept], counts };
 }
