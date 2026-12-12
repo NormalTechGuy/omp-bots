@@ -367,7 +367,9 @@ export interface SearchQuery {
 	/**
 	 * Leave out messages of this session that are still in the conversation's view
 	 * (session units with ts at or after `excludeSessionSince`, ISO; all of them when
-	 * omitted). Used by automatic recall so the conversation does not recall itself.
+	 * omitted), and their copies in other session files (a copied conversation keeps
+	 * entry ids and times). Used by automatic recall so the conversation does not
+	 * recall itself.
 	 */
 	excludeSessionId?: string;
 	excludeSessionSince?: string;

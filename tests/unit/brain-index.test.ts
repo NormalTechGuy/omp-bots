@@ -273,6 +273,45 @@ describe("BrainIndex links, memory states and projects", () => {
 		expect(byVector.every(h => h.via.join() === "vector")).toBe(true);
 		expect(ids(byVector).sort()).toEqual(["s:curious/e1", "s:old/e1"]);
 	});
+
+	test("a copied conversation's messages are one result each, and copies of messages in view are left out too", async () => {
+		const { index } = newIndex();
+		const said = (sid: string, eid: string, ts: string, text: string): UnitDraft => ({
+			id: `s:${sid}/${eid}`,
+			source: "session",
+			path: `/${sid}.jsonl`,
+			kind: "owner",
+			title: "Owner",
+			ts,
+			text,
+			embed: true,
+		});
+		const early = "2026-12-11T10:00:00.000Z";
+		const late = "2026-12-11T10:05:00.000Z";
+		await index.upsert([
+			// "fork" is an older copy of "cur": same entry ids and times.
+			said("cur", "e1", early, "Deploy the canary"),
+			said("cur", "e2", late, "Deploy the canary to staging first"),
+			said("fork", "e1", early, "Deploy the canary"),
+			said("fork", "e2", late, "Deploy the canary to staging first"),
+			// Same entry id, another time: another message.
+			said("old", "e1", "2026-12-10T09:00:00.000Z", "Deploy the canary as we did last week"),
+		]);
+		const all = ids(await index.search({ text: "deploy canary" }));
+		expect(all).toHaveLength(3);
+		expect(all.filter(id => id.endsWith("/e1") && !id.startsWith("s:old/"))).toHaveLength(1);
+		expect(all.filter(id => id.endsWith("/e2"))).toHaveLength(1);
+		expect(all).toContain("s:old/e1");
+
+		// e2 is in the asking conversation's view: neither copy comes back. e1 is not: one result, its own copy.
+		const recall = ids(await index.search({ text: "deploy canary", excludeSessionId: "cur", excludeSessionSince: "2026-12-11T10:03:00Z" }));
+		expect(recall.sort()).toEqual(["s:cur/e1", "s:old/e1"]);
+		// Copies do not take up places: two results are two messages.
+		const message = (id: string) => (id.startsWith("s:old/") ? "old" : id.slice(id.indexOf("/") + 1));
+		expect(new Set(ids(await index.search({ text: "deploy canary", limit: 2 })).map(message)).size).toBe(2);
+		// The whole conversation excluded: its copies everywhere are too.
+		expect(ids(await index.search({ text: "deploy canary", excludeSessionId: "cur" }))).toEqual(["s:old/e1"]);
+	});
 });
 
 describe("BrainIndex storage", () => {

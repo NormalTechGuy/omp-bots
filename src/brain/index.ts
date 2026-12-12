@@ -244,6 +244,17 @@ function eligible(row: UnitRow, q: SearchQuery): boolean {
 	return row.ts === null || !(Date.parse(row.ts) >= Date.parse(q.excludeSessionSince));
 }
 
+/**
+ * A session unit's message identity: entry id and time. omp keeps both when it
+ * copies a conversation (fork, cutover, a moved session), so the copies of one
+ * message in several session files share it. Undefined for other units.
+ */
+function messageKey(row: { id: string; source: string; ts: string | null }): string | undefined {
+	if (row.source !== "session" || row.ts === null) return undefined;
+	const slash = row.id.indexOf("/");
+	return slash < 0 ? undefined : `${row.id.slice(slash + 1)}@${row.ts}`;
+}
+
 /** Memories count only while active, unless the query asks for history. */
 function current(row: UnitRow, q: SearchQuery): boolean {
 	return row.kind !== "memory" || q.includeInactive === true || row.state === "active";
@@ -559,8 +570,10 @@ export class BrainIndex {
 	 * units alike: project isolation (units of another project never appear;
 	 * unprojected ones do), sources, kinds, the asking conversation's own
 	 * session units (`excludeSessionId`, from `excludeSessionSince` when
-	 * given), and memories only while active unless `includeInactive`.
-	 * Order: score descending, then id. Default limit 12.
+	 * given) and their copies in other session files, and memories only while
+	 * active unless `includeInactive`. Copies of one message (a copied
+	 * conversation) are one result, the asking conversation's copy when it has
+	 * one. Order: score descending, then id. Default limit 12.
 	 */
 	async search(q: SearchQuery): Promise<Hit[]> {
 		if (this.#closed) return [];
@@ -585,10 +598,15 @@ export class BrainIndex {
 				fused.set(rowid, e);
 			});
 		}
+		const inView = this.#inViewKeys(q);
+		const visible = (row: UnitRow): boolean => {
+			const key = inView && messageKey(row);
+			return !key || !inView.has(key);
+		};
 		const seeds: Scored[] = [];
 		for (const [rowid, e] of fused) {
 			const row = this.#row(rowid);
-			if (row) seeds.push({ row, score: e.score, via: e.via });
+			if (row && visible(row)) seeds.push({ row, score: e.score, via: e.via });
 		}
 		seeds.sort(byScoreThenId);
 
@@ -613,14 +631,49 @@ export class BrainIndex {
 			for (const r of top) {
 				for (const rowid of this.#neighbors(r.row.rowid)) {
 					const n = rowid === r.row.rowid ? undefined : this.#row(rowid);
-					if (n && eligible(n, q) && current(n, q)) add(n, r.score * LINK_DAMP, ["link"]);
+					if (n && eligible(n, q) && visible(n) && current(n, q)) add(n, r.score * LINK_DAMP, ["link"]);
 				}
 			}
 		}
-		return [...results.values()]
-			.sort(byScoreThenId)
-			.slice(0, limit)
-			.map(r => ({ unit: this.#toUnit(r.row), score: r.score, via: VIA_ORDER.filter(v => r.via.has(v)) }));
+		// One result per message: a copy ranks where its best copy ranks and is shown as the
+		// asking conversation's copy when it has one (that file is the one that stays).
+		const own = q.excludeSessionId ? `s:${q.excludeSessionId}/` : undefined;
+		const out: Scored[] = [];
+		const byMessage = new Map<string, Scored>();
+		for (const r of [...results.values()].sort(byScoreThenId)) {
+			const key = messageKey(r.row);
+			const first = key === undefined ? undefined : byMessage.get(key);
+			if (key === undefined || first === undefined) {
+				if (key !== undefined) byMessage.set(key, r);
+				out.push(r);
+				continue;
+			}
+			for (const v of r.via) first.via.add(v);
+			if (own && r.row.id.startsWith(own)) first.row = r.row;
+		}
+		return out.slice(0, limit).map(r => ({ unit: this.#toUnit(r.row), score: r.score, via: VIA_ORDER.filter(v => r.via.has(v)) }));
+	}
+
+	/**
+	 * Message keys of the asking conversation's units that `q` leaves out
+	 * (`excludeSessionId`, from `excludeSessionSince`), so that their copies in
+	 * other session files are left out too. Undefined without `excludeSessionId`.
+	 */
+	#inViewKeys(q: SearchQuery): Set<string> | undefined {
+		if (!q.excludeSessionId) return undefined;
+		// "0" follows "/", so every id with the prefix `s:<id>/` sorts in [lo, hi) and the id index is used.
+		const params: string[] = [`s:${q.excludeSessionId}/`, `s:${q.excludeSessionId}0`];
+		let sql = "SELECT id, source, ts FROM units WHERE id >= ? AND id < ? AND source = 'session'";
+		if (q.excludeSessionSince !== undefined) {
+			sql += " AND IFNULL(julianday(ts) >= julianday(?), 0)";
+			params.push(q.excludeSessionSince);
+		}
+		const keys = new Set<string>();
+		for (const row of this.#db.query<{ id: string; source: string; ts: string | null }, string[]>(sql).all(...params)) {
+			const key = messageKey(row);
+			if (key) keys.add(key);
+		}
+		return keys;
 	}
 
 	#ftsList(table: "fts_words" | "fts_tri", match: string, q: SearchQuery, depth: number): number[] {
