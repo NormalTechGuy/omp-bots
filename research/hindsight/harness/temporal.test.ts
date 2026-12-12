@@ -20,32 +20,34 @@ import { loadFixtures } from "../fixtures/load";
 import { ensurePrivateDir, privatePath } from "../tools/paths";
 import { getArm } from "./arm";
 import { ProductionArm } from "./arm-a";
-import { applyShuffle, shufflePermutation } from "./c7-shuffle";
+import { applyShuffle, ShuffledTimeArm, shufflePermutation } from "./c7-shuffle";
 import { type HistoryItem, itemVersion, type RecallQuery } from "./types";
 
 const DAY = 86_400_000;
 const at = (iso: string) => Date.parse(iso);
 const win = (start: string, end: string) => ({ startMs: at(`${start}T00:00:00Z`), endMs: at(`${end}T00:00:00Z`) + DAY - 1 });
 
-describe("T-parse on S-time windows", () => {
-	for (const split of ["dev", "test"] as const) {
-		test(`every ${split} window is parsed exactly`, () => {
-			const cases = loadFixtures("s-time", split);
-			let n = 0;
-			for (const c of cases) {
-				for (const fq of c.queries) {
-					const w = parseWindow(fq.query.text, fq.query.now);
-					expect({ q: fq.query.text, now: fq.query.now, w: w && { start: w.start, end: w.end } }).toEqual({
-						q: fq.query.text,
-						now: fq.query.now,
-						w: { start: fq.expected.window!.start, end: fq.expected.window!.end },
-					});
-					n++;
-				}
+/**
+ * Dev fixtures only (design Delta 2): the S-time test windows were checked here once before the
+ * freeze (R1 item 2) and are regression fixtures now; blind claims use 1f's fresh held-out family.
+ */
+describe("T-parse on S-time dev windows", () => {
+	test("every dev window is parsed exactly", () => {
+		const cases = loadFixtures("s-time", "dev");
+		let n = 0;
+		for (const c of cases) {
+			for (const fq of c.queries) {
+				const w = parseWindow(fq.query.text, fq.query.now);
+				expect({ q: fq.query.text, now: fq.query.now, w: w && { start: w.start, end: w.end } }).toEqual({
+					q: fq.query.text,
+					now: fq.query.now,
+					w: { start: fq.expected.window!.start, end: fq.expected.window!.end },
+				});
+				n++;
 			}
-			expect(n).toBe(split === "dev" ? 40 : 200);
-		});
-	}
+		}
+		expect(n).toBe(40);
+	});
 });
 
 describe("T-parse rules", () => {
@@ -280,6 +282,21 @@ describe("arm B.temp: session units carry their mention time in every arm", () =
 		await b.close();
 	});
 
+	test("C7 wrapper: B.temp scores with the swapped dates (in-window turn lost) and still shows the true dates", async () => {
+		const inner = new ProductionArm({ id: "B.temp", dir: path.join(ROOT, "c7"), embedder: new TableEmbedder(table), caps: { tool: 2000, custom: 6000 }, overfetch: true, experiments: { temporal: { arm: true, minCos: 0.1 } } });
+		const swap = { "lme-qq": { [items[0]!.blockId]: items[1]!.mentionedAt, [items[1]!.blockId]: items[0]!.mentionedAt } };
+		const arm = new ShuffledTimeArm(inner, items, swap, "test");
+		await arm.ingest(items);
+		expect((await arm.settle()).ok).toBe(true);
+		expect(inner.index.unit(items[1]!.id)?.ts).toBe(items[0]!.mentionedAt);
+		const cands = await arm.candidates(q, 0);
+		expect(cands.map(c => c.ref)).not.toContain(items[1]!.id);
+		expect(cands.length).toBeGreaterThan(0);
+		for (const c of cands) expect(c.when).toBe(items.find(i => i.id === c.ref)?.mentionedAt);
+		expect(arm.config.c7).toEqual({ seed: "test" });
+		await arm.close();
+	});
+
 	test("the registered B.temp refuses a config without a temporal part", async () => {
 		await expect(getArm("B.temp").factory({ runDir: ensurePrivateDir(path.join(ROOT, "reg")), config: { caps: { tool: 2000, custom: 6000 }, temporal: {} } } as never)).rejects.toThrow(/names no part/);
 	});
@@ -301,7 +318,7 @@ describe("C7 shuffle", () => {
 		const times = Object.values(p["lme-qq"]!).sort();
 		expect(times).toEqual(["2025-01-01", "2025-02-01", "2025-03-01", "2025-04-01", "2025-05-01"].map(d => `${d}T00:00:00.000Z`));
 	});
-	test("only mentionedAt moves (by its block's shift); availability, text, versions and order stay", () => {
+	test("only the times move (by the block's shift); availability, text, versions and order stay", () => {
 		const p = shufflePermutation(items, "20261212");
 		const out = applyShuffle(items, p);
 		out.forEach((it, i) => {
@@ -311,5 +328,12 @@ describe("C7 shuffle", () => {
 		});
 		expect(out[0]!.mentionedAt).toBe(out[1]!.mentionedAt);
 		expect(out.some((it, i) => it.mentionedAt !== items[i]!.mentionedAt)).toBe(true);
+	});
+	test("a production time (unit.ts) moves with the mention time", () => {
+		const it = { ...items[2]!, unit: { ...items[2]!.unit!, ts: "2025-02-01T09:30:00.000Z" } };
+		const [moved] = applyShuffle([it], { "lme-qq": { [it.blockId]: "2025-04-01T00:00:00.000Z" } });
+		expect(moved!.mentionedAt).toBe("2025-04-01T00:00:00.000Z");
+		expect(moved!.unit!.ts).toBe("2025-04-01T09:30:00.000Z");
+		expect(moved!.availableAt).toBe(it.availableAt);
 	});
 });

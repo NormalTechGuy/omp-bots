@@ -14,7 +14,7 @@
  *
  *   bun research/hindsight/harness/stime.ts dev [--temporal '{"arm":true,"minCos":0.1,"prox":true,"recency":"linear-365d"}']
  *     → P/batch2/2b/stime-<split>.json
- *   … --c7   B.temp reads C7-shuffled mention times (c7-shuffle.ts, seed 20261212; A unchanged)
+ *   … --c7   B.temp scores with C7-shuffled times (ShuffledTimeArm, seed 20261212; shown dates true; A unchanged)
  *     → P/batch2/2b/stime-<split>-c7.json
  */
 
@@ -29,7 +29,7 @@ import { ensurePrivateDir, privatePath, writePrivate } from "../tools/paths";
 import { getArm } from "./arm";
 import { ProductionArm } from "./arm-a";
 import { Replay, TimelineIndex } from "./replay";
-import { applyShuffle, shufflePermutation } from "./c7-shuffle";
+import { ShuffledTimeArm, shufflePermutation } from "./c7-shuffle";
 import { answerQuery } from "./run";
 import type { RecallMode, RecallQuery } from "./types";
 
@@ -47,6 +47,8 @@ interface ProbeResult {
 
 async function main(): Promise<void> {
 	const split = (process.argv[2] ?? "dev") as Split;
+	// Design Delta 2: pre-freeze checks use dev fixtures only.
+	if (split !== "dev" && !fs.existsSync(privatePath("prereg", "SHA256"))) throw new Error(`stime: split ${split} only after the prereg freeze (P/prereg/SHA256)`);
 	const ti = process.argv.indexOf("--temporal");
 	const temporal: TemporalExperiment = ti >= 0 ? JSON.parse(process.argv[ti + 1] as string) : { arm: true, minCos: 0.1, prox: true, recency: "linear-365d" };
 	const inner = new CachedEmbedder(new OmpWorkerEmbedder({ model: "fast-bge-base-en-v1.5", ompBin: "omp", initTimeoutMs: 120_000, embedTimeoutMs: 120_000 }), privatePath("cache", "embed", "bge-base-omp-worker.sqlite"));
@@ -69,10 +71,10 @@ async function main(): Promise<void> {
 			parser.push({ queryId: fq.query.queryId, expected: [fq.expected.window!.start, fq.expected.window!.end], parsed: w ? [w.start, w.end] : null });
 		}
 		for (const a of arms) {
-			const timeline = c7 && a.id === "B.temp" ? { ...c.timeline, items: applyShuffle(c.timeline.items, shufflePermutation(c.timeline.items, "20261212")) } : c.timeline;
-			const index = new TimelineIndex(timeline);
+			const index = new TimelineIndex(c.timeline);
 			const dir = ensurePrivateDir(path.join(root, c.caseId, a.id));
-			const arm = a.make(path.join(dir, "arm"));
+			const inner = a.make(path.join(dir, "arm"));
+			const arm = c7 && a.id === "B.temp" ? new ShuffledTimeArm(inner, c.timeline.items, shufflePermutation(c.timeline.items, "20261212"), "20261212") : inner;
 			const replay = new Replay(index, arm, { runDir: dir });
 			await replay.start();
 			const spec = getArm(a.id);
