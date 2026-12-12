@@ -11,9 +11,21 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type BrainExperiments, type Embedder, type Hit, MEMORY_KINDS, MEMORY_STATES, type SearchQuery, type Unit, type UnitDraft, type UnitSource } from "../core/types";
+import {
+	type BrainExperiments,
+	type Embedder,
+	type Hit,
+	MEMORY_KINDS,
+	MEMORY_STATES,
+	type RerankExperiment,
+	type SearchQuery,
+	type Unit,
+	type UnitDraft,
+	type UnitSource,
+} from "../core/types";
 import { wikiTarget } from "../library/frontmatter";
 import { queryTerms, trigramMatch, wordsMatch } from "./tokenize";
+import { AUTO_CANDIDATES, AUTO_MIN_COSINE, AUTO_MIN_SHARE, pairDoc, scoreOrFallback } from "./rerank";
 import { parseWindow, type TemporalCandidate, temporalEntries, temporalFactor, type TimeWindow } from "./temporal";
 
 /**
@@ -654,7 +666,9 @@ export class BrainIndex {
 			const key = inView && messageKey(row);
 			return !key || !inView.has(key);
 		};
-		const relevance = q.auto ? this.#autoRelevance(fused.keys(), words, idents, vec.cosine) : undefined;
+		// M2 (research) also needs every candidate's keyword share.
+		const shares = q.auto && ex?.rerank?.auto ? new Map<number, number>() : undefined;
+		const relevance = q.auto ? this.#autoRelevance(fused.keys(), words, idents, vec.cosine, shares) : undefined;
 		const seeds: Scored[] = [];
 		for (const [rowid, e] of fused) {
 			const row = this.#row(rowid);
@@ -667,6 +681,10 @@ export class BrainIndex {
 			if (r !== undefined) seeds.push({ row, score: r * autoWeight(row), via: e.via });
 		}
 		seeds.sort(byScoreThenId);
+		// M2 (research): the reranker gates automatic recall; undefined (off, or the reranker failed) = production.
+		const gated =
+			relevance && ex?.rerank?.auto ? await this.#rerankAuto(q, ex.rerank, fused, visible, relevance, shares, vec.cosine, [...idents, ...words]) : undefined;
+		if (this.#closed) return [];
 
 		const results = new Map<number, Scored>();
 		// Fused ranks add up; an automatic-recall relevance is a level, so a unit reached twice keeps the higher.
@@ -679,11 +697,18 @@ export class BrainIndex {
 				results.set(row.rowid, { row, score, via: new Set(via) });
 			}
 		};
-		for (const s of seeds) {
-			if (current(s.row, q)) add(s.row, s.score, s.via);
-			else if (s.row.state === "superseded") {
-				for (const next of this.#successors(s.row.rowid)) if (eligible(next, q) && current(next, q)) add(next, s.score, ["link"]);
+		if (gated) for (const s of gated) add(s.row, s.score, s.via);
+		else
+			for (const s of seeds) {
+				if (current(s.row, q)) add(s.row, s.score, s.via);
+				else if (s.row.state === "superseded") {
+					for (const next of this.#successors(s.row.rowid)) if (eligible(next, q) && current(next, q)) add(next, s.score, ["link"]);
+				}
 			}
+		// M1 (research): the reranker orders the head of manual search before links are followed.
+		if (!q.auto && ex?.rerank?.candidates) {
+			await this.#rerankHead(q, ex.rerank, results, [...idents, ...words]);
+			if (this.#closed) return [];
 		}
 		if (q.expand !== false && !q.auto) {
 			const top = [...results.values()].sort(byScoreThenId).slice(0, limit);
@@ -718,6 +743,71 @@ export class BrainIndex {
 			if (own && r.row.id.startsWith(own)) first.row = r.row;
 		}
 		return out.slice(0, limit).map(r => ({ unit: this.#toUnit(r.row), score: r.score, via: VIA_ORDER.filter(v => r.via.has(v)) }));
+	}
+
+	/**
+	 * M1: the top `rr.candidates` results (score order) get score 1 + p, the
+	 * reranker's probability; the rest keep their fused score (< 1). Unchanged
+	 * when the reranker fails or times out.
+	 */
+	async #rerankHead(q: SearchQuery, rr: RerankExperiment, results: Map<number, Scored>, terms: string[]): Promise<void> {
+		const head = [...results.values()].sort(byScoreThenId).slice(0, Math.max(0, Math.floor(rr.candidates ?? 0)));
+		const docs = head.map(r => pairDoc(r.row.title, rr.text(this.#toUnit(r.row)) ?? "", terms, r.row.ts, rr.datePrefix));
+		const probs = await scoreOrFallback(rr, "manual", q.text, docs);
+		if (probs) head.forEach((r, i) => (r.score = 1 + (probs[i] as number)));
+	}
+
+	/**
+	 * M2: the fused top `candidates` (default 40) among visible units with cosine
+	 * ≥ `minCosine` (0.45) or keyword share ≥ `minShare` (0.5), superseded
+	 * memories replaced by their current successors, scored by the reranker;
+	 * kept at p ≥ threshold (mode `and`: and passing today's floor), scored p ×
+	 * origin weight. Undefined when the reranker fails or times out.
+	 */
+	async #rerankAuto(
+		q: SearchQuery,
+		rr: RerankExperiment,
+		fused: ReadonlyMap<number, { score: number; via: Set<Via> }>,
+		visible: (row: UnitRow) => boolean,
+		relevance: (row: UnitRow) => number | undefined,
+		shares: ReadonlyMap<number, number> | undefined,
+		cosine: ReadonlyMap<number, number> | undefined,
+		terms: string[],
+	): Promise<Scored[] | undefined> {
+		const gate = rr.auto;
+		if (!gate) return undefined;
+		const minCos = gate.minCosine ?? AUTO_MIN_COSINE;
+		const minShare = gate.minShare ?? AUTO_MIN_SHARE;
+		const ranked: { row: UnitRow; score: number; via: Set<Via> }[] = [];
+		for (const [rowid, e] of fused) {
+			const row = this.#row(rowid);
+			if (!row || !visible(row)) continue;
+			if ((cosine?.get(rowid) ?? -1) >= minCos || (shares?.get(rowid) ?? 0) >= minShare) ranked.push({ row, score: e.score, via: e.via });
+		}
+		ranked.sort(byScoreThenId);
+		const pool: { row: UnitRow; floor: boolean; via: Set<Via> }[] = [];
+		const seen = new Set<number>();
+		const take = (row: UnitRow, floor: boolean, via: Set<Via>): void => {
+			if (seen.has(row.rowid)) return;
+			seen.add(row.rowid);
+			pool.push({ row, floor, via });
+		};
+		for (const c of ranked.slice(0, Math.max(0, Math.floor(gate.candidates ?? AUTO_CANDIDATES)))) {
+			const floor = relevance(c.row) !== undefined;
+			if (current(c.row, q)) take(c.row, floor, c.via);
+			else if (c.row.state === "superseded") {
+				for (const next of this.#successors(c.row.rowid)) if (eligible(next, q) && current(next, q)) take(next, floor, new Set<Via>(["link"]));
+			}
+		}
+		const docs = pool.map(p => pairDoc(p.row.title, rr.text(this.#toUnit(p.row)) ?? "", terms, p.row.ts, rr.datePrefix));
+		const probs = await scoreOrFallback(rr, "auto", q.text, docs);
+		if (!probs) return undefined;
+		const kept: Scored[] = [];
+		pool.forEach((p, i) => {
+			const prob = probs[i] as number;
+			if (prob >= gate.threshold && (gate.mode === "replace" || p.floor)) kept.push({ row: p.row, score: prob * autoWeight(p.row), via: p.via });
+		});
+		return kept.sort(byScoreThenId);
 	}
 
 	/**
@@ -853,6 +943,7 @@ export class BrainIndex {
 		words: readonly string[],
 		idents: readonly string[],
 		cosine: ReadonlyMap<number, number> | undefined,
+		shares?: Map<number, number>,
 	): (row: UnitRow) => number | undefined {
 		const wanted = new Set(candidates);
 		const units = this.#db.query<{ n: number }, []>("SELECT count(*) AS n FROM units").get()?.n ?? 0;
@@ -879,6 +970,7 @@ export class BrainIndex {
 				matched.set(rowid, m);
 			}
 		}
+		if (shares) for (const [rowid, m] of matched) shares.set(rowid, total > 0 ? m.weight / total : 0);
 		return row => {
 			const m = matched.get(row.rowid);
 			const share = m && total > 0 ? m.weight / total : 0;

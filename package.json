@@ -20,5 +20,9 @@
   },
   "dependencies": {
     "chrono-node": "2.10.3"
+  },
+  "optionalDependencies": {
+    "@anush008/tokenizers": "0.6.0",
+    "onnxruntime-node": "1.31.1"
   }
 }
