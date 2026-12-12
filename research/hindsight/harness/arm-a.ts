@@ -413,6 +413,11 @@ export function setArmEmbedder(f: (ctx: ArmContext) => Embedder | null): void {
 	embedderFactory = f;
 }
 
+/** The embedder registered arms use (for arms registered in other modules, e.g. arm-rr.ts). */
+export function armEmbedder(ctx: ArmContext): Embedder | null {
+	return embedderFactory(ctx);
+}
+
 /** Frozen paired caps: `ctx.config.caps`, else `P/prereg/caps.json` (`{ tool, custom }`); none → the factory refuses (fail closed). */
 export function frozenCaps(ctx: ArmContext): Caps {
 	const given = ctx.config.caps as Partial<Caps> | undefined;
