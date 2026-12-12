@@ -16,6 +16,8 @@ export const D1 = `${P}/d1-lme`;
 /** Arm-readable files: haystacks, queries, splits. Never gold, types, original ids. */
 export const ARM = `${D1}/arm`;
 export const SECRET = `${D1}/secret`;
+/** Private seed of the order of queries.jsonl and the split lists (Delta 2 item 3). */
+export const ORDER_SEED = `${D1}/order-seed`;
 export const SIDECAR = `${D1}/sidecar.jsonl`;
 export const QA_LIST = `${D1}/qa-list.json`;
 export const FREEZE = `${D1}/freeze.json`;
@@ -75,7 +77,12 @@ export interface D1Query {
 	queryId: string;
 	text: string;
 	project: string;
+	/** Question date: anchor for temporal parsing, recency and the answer prompt's "Current Date". */
 	now: string;
+	/** D1 complete-history mode (Delta 2 item 7): every supplied turn is available to every arm. */
+	history: "complete";
+	/** Availability cut in that mode: the haystack's last session date + 1 s (every item is before it). */
+	historyAsOf: string;
 }
 /** Private gold and original ids; read by scorers only, never by an arm or a model prompt. */
 export interface SidecarRow {
@@ -99,6 +106,12 @@ export interface SidecarRow {
 	/** Slots dated at or after the question date. */
 	futureSlots: number[];
 	turns: number;
+	/** `has_answer` items dated at or after `now` (reachable only in complete-history mode). */
+	futureEvidenceItems: string[];
+	/** Feasibility-probe exposure before the freeze (D-002; lme.exposures.ts), null if none. */
+	feasibilityExposure: "gold-scored" | "text-only" | null;
+	/** Excluded from LongMemEval test headlines (D-002: gold-scored exposure); reported with them for sensitivity. */
+	headlineExcluded: boolean;
 }
 
 export function sha256(data: string | Uint8Array): string {
@@ -143,6 +156,9 @@ export function isoOf(d: string): string {
 /** Deterministic rank key for seeded selection (independent of the run secret). */
 export const rankKey = (qid: string): string => sha256(`${SEED}|${qid}`);
 export const isAbstention = (qid: string): boolean => qid.endsWith("_abs");
+
+/** Seeded position key of a question token in arm-readable lists (never source order). */
+export const armOrderKey = (orderSeed: string, qtok: string): string => sha256(`${orderSeed}|${qtok}`);
 
 /** Ingest order of a haystack (Delta 1 item 4): session date, then slot. */
 export function slotOrder(q: LmeQuestion): number[] {

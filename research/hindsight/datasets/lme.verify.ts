@@ -15,13 +15,23 @@
  *     (quotas, abstention positions, largest-remainder prefix bound);
  *   - no original question id, session id, `_abs`, question type or gold
  *     field name occurs in arm-readable files beyond its occurrences in the
- *     source text those files carry.
+ *     source text those files carry;
+ *   - queries.jsonl and the split lists follow the private seeded order, not
+ *     source order (Delta 2 item 3);
+ *   - complete-history mode (Delta 2 item 7): every query carries
+ *     history = complete and historyAsOf = last session + 1 s; every item is
+ *     before it; all `has_answer` items are indexable (non-empty trimmed
+ *     text) and have a vector in the D1 cache;
+ *   - feasibility exposures (D-002) in the sidecar equal lme.exposures.ts.
  * Writes P/d1-lme/roundtrip.json; exits 1 on any failure.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
 import {
 	ABS_TYPES,
+	armOrderKey,
+	ORDER_SEED,
+	sha256,
 	ARM,
 	type D1Item,
 	type D1Query,
@@ -45,7 +55,10 @@ import {
 	SOURCE,
 	TYPES,
 } from "./lme.common";
+import { Database } from "bun:sqlite";
 import { assertPrivate, writePrivate } from "../tools/paths";
+import { CACHE_DB, modelInput } from "./lme.embed-cache";
+import { feasibilityExposures } from "./lme.exposures";
 
 const failures: string[] = [];
 const fail = (msg: string): void => {
@@ -61,7 +74,14 @@ const questions = JSON.parse(readFileSync(assertPrivate(SOURCE), "utf8")) as Lme
 const secret = readFileSync(assertPrivate(SECRET), "utf8").trim();
 const sidecar = readJsonl<SidecarRow>(SIDECAR);
 const byTok = new Map(sidecar.map(r => [r.qtok, r]));
-const queries = new Map(readJsonl<D1Query>(`${ARM}/queries.jsonl`).map(q => [q.queryId, q]));
+const queryRows = readJsonl<D1Query>(`${ARM}/queries.jsonl`);
+const queries = new Map(queryRows.map(q => [q.queryId, q]));
+const orderSeed = readFileSync(assertPrivate(ORDER_SEED), "utf8").trim();
+const exposures = feasibilityExposures(questions);
+const cache = new Database(assertPrivate(CACHE_DB), { readonly: true });
+const hasVector = cache.query<{ n: number }, [string]>("SELECT count(*) n FROM vectors WHERE key = ?");
+let evidenceReachable = 0;
+let futureEvidence = 0;
 const splits = JSON.parse(readFileSync(assertPrivate(`${ARM}/splits.json`), "utf8")) as { dev: string[]; test: string[] };
 const qa = JSON.parse(readFileSync(assertPrivate(QA_LIST), "utf8")) as { list: string[] };
 const hayFiles = readdirSync(assertPrivate(`${ARM}/haystacks`));
@@ -147,10 +167,39 @@ for (const q of questions) {
 			if (!row.goldSlots.includes(s) || !byId.has(itemId(tok, s, 0))) fail(`${tok}: gold slot ${s} not mapped`);
 		}
 	}
+	// Complete-history mode: the availability cut is after the last session; evidence is indexable and embedded.
+	const asOf = new Date(Math.max(...q.haystack_dates.map(d => Date.parse(isoOf(d)))) + 1000).toISOString();
+	if (query?.history !== "complete" || query.historyAsOf !== asOf) fail(`${tok}: history mode fields`);
+	if (got.some(it => it.availableAt >= asOf)) fail(`${tok}: item at or after historyAsOf`);
+	for (const id of row.hasAnswerItems) {
+		const it = byId.get(id);
+		const text = it?.text.trim() ?? "";
+		if (it && text && it.availableAt < asOf && it.unit.embed && (hasVector.get(sha256(modelInput(text, "document")))?.n ?? 0) === 1) evidenceReachable++;
+		else fail(`${tok}: evidence ${id} not reachable`);
+	}
+	const fut = row.hasAnswerItems.filter(id => (byId.get(id)?.availableAt ?? "") >= (query?.now ?? ""));
+	futureEvidence += fut.length;
+	if (JSON.stringify(fut.sort()) !== JSON.stringify(row.futureEvidenceItems)) fail(`${tok}: futureEvidenceItems`);
+	const exp = exposures.get(q.question_id)?.level ?? null;
+	if (row.feasibilityExposure !== exp || row.headlineExcluded !== (exp === "gold-scored" && row.split === "test")) fail(`${tok}: exposure flags`);
 	const future = q.haystack_dates.flatMap((d, i) => (isoOf(d) >= isoOf(q.question_date) ? [i] : []));
 	if (JSON.stringify(future) !== JSON.stringify(row.futureSlots) || row.timeConsistent !== (future.length === 0))
 		fail(`${tok}: time-consistency flag`);
 }
+
+// ---- arm-readable order (Delta 2 item 3) ----------------------------------------------------
+const seeded = (toks: string[]): string[] => [...toks].sort((a, b) => armOrderKey(orderSeed, a).localeCompare(armOrderKey(orderSeed, b)));
+const queryToks = queryRows.map(q => q.queryId);
+const sourceToks = questions.map(q => qtokOf(secret, q.question_id));
+if (JSON.stringify(queryToks) !== JSON.stringify(seeded(queryToks))) fail("queries.jsonl is not in the seeded order");
+if (JSON.stringify(queryToks) === JSON.stringify(sourceToks)) fail("queries.jsonl is in source order");
+// Longest run of one question type in file order (source order had runs of 70, 62, 30, 71, 133, 78, 56).
+let longestTypeRun = 0;
+for (let i = 0, run = 0; i < queryToks.length; i++) {
+	run = i > 0 && byTok.get(queryToks[i] as string)?.type === byTok.get(queryToks[i - 1] as string)?.type ? run + 1 : 1;
+	longestTypeRun = Math.max(longestTypeRun, run);
+}
+const absPositions = queryToks.flatMap((t, i) => (byTok.get(t)?.abstention ? [i] : []));
 
 // ---- splits --------------------------------------------------------------------------------
 const typeOf = new Map(sidecar.map(r => [r.qtok, r]));
@@ -171,6 +220,8 @@ for (const [name, list] of [
 		if (r.abstention) c[name === "dev" ? "devAbs" : "testAbs"]++;
 	}
 }
+if (JSON.stringify(splits.dev) !== JSON.stringify(seeded(splits.dev)) || JSON.stringify(splits.test) !== JSON.stringify(seeded(splits.test)))
+	fail("split lists are not in the seeded order");
 if (splits.dev.length !== 60 || splits.test.length !== 440) fail(`split sizes ${splits.dev.length}/${splits.test.length}`);
 if (new Set([...splits.dev, ...splits.test]).size !== 500) fail("splits overlap or miss questions");
 for (const t of TYPES) {
@@ -243,6 +294,14 @@ const report = {
 	goldSlotsChecked,
 	hasAnswerChecked,
 	splits: { dev: splits.dev.length, test: splits.test.length, testNonAbstention: testNonAbs, perType: splitCounts },
+	armOrder: { seeded: true, longestTypeRun, abstentionPositions: absPositions },
+	completeHistory: { evidenceItems: hasAnswerChecked, evidenceReachable, futureEvidence },
+	exposures: {
+		goldScored: [...exposures.values()].filter(e => e.level === "gold-scored").length,
+		textOnly: [...exposures.values()].filter(e => e.level === "text-only").length,
+		headlineExcludedTest: sidecar.filter(r => r.headlineExcluded).length,
+		goldScoredDev: sidecar.filter(r => r.feasibilityExposure === "gold-scored" && r.split === "dev").map(r => r.qtok),
+	},
 	qaList: { size: list.length, maxPrefixDeviation: Number(maxPrefixDev.toFixed(4)), perType: cnt },
 	leakCheck: {
 		needles: needles.size + words.length + 1,
