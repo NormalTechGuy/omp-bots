@@ -161,6 +161,17 @@ const md = [
 		{ mode: "auto", metric: "hit", label: "auto hit" },
 	]),
 	"",
+	"### LongMemEval test headline, window questions W (independent annotation; Q3's set) and the rest",
+	resultsTable(lme, "headline-W", [
+		{ mode: "manual", metric: "deAll", label: "W manual DE-all@12k" },
+		{ mode: "auto", metric: "clean", label: "W auto clean-outcome" },
+	]),
+	"",
+	resultsTable(lme, "headline-nonW", [
+		{ mode: "manual", metric: "deAll", label: "non-W manual DE-all@12k" },
+		{ mode: "auto", metric: "clean", label: "non-W auto clean-outcome" },
+	]),
+	"",
 	"### LongMemEval test headline, secondary",
 	resultsTable(lme, "headline", [
 		{ mode: "manual", metric: "deAny", label: "manual DE-any" },
