@@ -4,7 +4,7 @@
  * Gold comes only from the private sidecar (LME) and the fixtures' expected
  * outcomes (S-time); arms never read either.
  *
- *   bun research/hindsight/harness/l2-score.ts --dataset lme|stime --runs label[,label…] --out file.json
+ *   bun research/hindsight/harness/l2-score.ts --dataset lme|stime --runs label[,label…] --out file.json [--base arm]   (paired base, default A)
  *   LME subsets: all, headline (headlineExcluded false), headline-W / headline-nonW (independent window annotation)
  *
  * LME, per mode, over R = non-abstention questions with has_answer turns:
@@ -195,6 +195,7 @@ function scoreStime(recs: L2Record[], split: string): Scored[] {
 async function main(): Promise<void> {
 	const dataset = arg("dataset");
 	const labels = arg("runs").split(",");
+	const baseArm = arg("base", "A");
 	const recs: L2Record[] = [];
 	const manifests: unknown[] = [];
 	let split = "";
@@ -234,13 +235,13 @@ async function main(): Promise<void> {
 				const rs = recs.filter(r => r.arm === a && r.mode === mode && keep(r));
 				scored.set(a, dataset === "lme" ? scoreLme(rs, sidecar as Map<string, SidecarRow>) : scoreStime(rs, split));
 			}
-			const base = scored.get("A");
+			const base = scored.get(baseArm);
 			for (const a of arms) {
 				const rows = scored.get(a) as Scored[];
 				cells.push({ subset, mode, arm: a, n: rows.length, metrics: summarise(rows) });
 				const types = [...new Set(rows.map(r => r.type))].sort();
 				for (const t of types) byType.push({ subset, mode, arm: a, type: t, metrics: summarise(rows.filter(r => r.type === t)) });
-				if (!base || a === "A") continue;
+				if (!base || a === baseArm) continue;
 				for (const m of Object.keys(rows[0]?.bin ?? {})) {
 					const p = paired(base, rows, m);
 					if (p) pairedOut.push({ subset, mode, arm: a, metric: m, ...p });
@@ -248,7 +249,7 @@ async function main(): Promise<void> {
 			}
 		}
 	}
-	const out = { dataset, split, runs: labels, records: recs.length, errors, fallbacks, manifests, cells, paired: pairedOut, byType };
+	const out = { dataset, split, base: baseArm, runs: labels, records: recs.length, errors, fallbacks, manifests, cells, paired: pairedOut, byType };
 	writePrivate(assertPrivate(arg("out")), JSON.stringify(out, null, 1));
 	console.log(JSON.stringify({ dataset, split, records: recs.length, errors, fallbacks, arms: arms.length }));
 }

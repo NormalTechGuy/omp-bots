@@ -15,7 +15,7 @@
  *       --arms <arms.json> --label L [--shard i/n] [--questions K] [--latency] [--only tl,tl…]
  *     → P/batchL/L2/runs/<label>/shard-<i>.jsonl (one record per query × arm × mode) + manifest-<i>.json
  *
- * arms.json: [{ id, rerank?: { model: "hs"|"minilm", candidates, datePrefix, auto?: { mode, threshold } },
+ * arms.json: [{ id, rerank?: { model: "hs"|"minilm", candidates, datePrefix, maxTokens?, auto?: { mode, threshold } },
  *               temporal?: TemporalExperiment, graph?: { ent, adj, sem, typed, seedMinCos }, c7?: true }]
  *
  * Test splits are refused until P/batchL/L2/params.json and its sha256 file exist (frozen on dev).
@@ -47,7 +47,8 @@ import type { Candidate, HistoryItem, MemoryArm, RecallMode, RecallQuery } from 
 
 export interface ArmDef {
 	id: string;
-	rerank?: { model: "hs" | "minilm"; candidates: number; datePrefix: boolean; auto?: { mode: "replace" | "and"; threshold: number } };
+	/** `maxTokens`: pair token cap (default 8,192 for hs-rerank-1, 512 for MiniLM). */
+	rerank?: { model: "hs" | "minilm"; candidates: number; datePrefix: boolean; maxTokens?: number; auto?: { mode: "replace" | "and"; threshold: number } };
 	temporal?: TemporalExperiment;
 	graph?: Omit<GraphExperiment, "position">;
 	c7?: boolean;
@@ -256,11 +257,15 @@ async function main(): Promise<void> {
 		close: async () => {},
 	};
 
+	// One reranker per (model, pair cap); arms keyed the same way share its memo.
+	const rrKey = (r: NonNullable<ArmDef["rerank"]>) => `${r.model}:${r.maxTokens ?? MAX_TOKENS[r.model]}`;
 	const rerankers = new Map<string, { onnx: OnnxReranker; memo: MemoReranker }>();
-	for (const m of new Set(arms.flatMap(a => (a.rerank ? [a.rerank.model] : [])))) {
-		const onnx = new OnnxReranker({ modelDir: privatePath("models", MODEL_DIRS[m]), threads: 4, batch: 4, arena: true, maxTokens: MAX_TOKENS[m] });
+	for (const r of arms.flatMap(a => (a.rerank ? [a.rerank] : []))) {
+		const key = rrKey(r);
+		if (rerankers.has(key)) continue;
+		const onnx = new OnnxReranker({ modelDir: privatePath("models", MODEL_DIRS[r.model]), threads: 4, batch: 4, arena: true, maxTokens: r.maxTokens ?? MAX_TOKENS[r.model] });
 		await onnx.load();
-		rerankers.set(m, { onnx, memo: new MemoReranker(onnx) });
+		rerankers.set(key, { onnx, memo: new MemoReranker(onnx) });
 	}
 	const afterLoad = rssMb();
 	const spec = getArm("A");
@@ -282,7 +287,7 @@ async function main(): Promise<void> {
 		const exOf = (a: ArmDef): BrainExperiments => {
 			const ex: BrainExperiments = {};
 			if (a.rerank) {
-				const rr = rerankers.get(a.rerank.model) as { onnx: OnnxReranker; memo: MemoReranker };
+				const rr = rerankers.get(rrKey(a.rerank)) as { onnx: OnnxReranker; memo: MemoReranker };
 				const r: RerankExperiment = {
 					reranker: latency ? rr.onnx : rr.memo,
 					text,
