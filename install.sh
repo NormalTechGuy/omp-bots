@@ -131,16 +131,27 @@ if [ ! -f "$CONFIG" ]; then
 fi
 jq -e '.agents | type == "object"' "$plan_config" >/dev/null 2>&1 || { echo "$plan_config is not valid JSON with an \"agents\" object" >&2; exit 1; }
 
+# Search options: only literal true (or, for rerank, an object of settings) turns one on, as in the
+# extension, which refuses any other value; stop here rather than set up agents for a config it rejects.
+bad=$(jq -r '.agents | to_entries[] | .key as $a | (.value.brain // {}) |
+	(if has("temporal") and (.temporal | type) != "boolean" then "agent \($a): brain.temporal must be true or false" else empty end),
+	(if has("rerank") and ((.rerank | type) as $t | $t != "boolean" and $t != "object") then "agent \($a): brain.rerank must be true, false or an object" else empty end)' "$plan_config" 2>/dev/null || true)
+if [ -n "$bad" ]; then printf '%s\n' "$bad" | sed "s|^|$plan_config: |" >&2; echo "fix these values and run install.sh again" >&2; exit 1; fi
+# The reranker's runtime is needed when an agent turns it on; the managed model only when one of
+# them uses the default model directory (no modelDir of its own), or with --reranker.
+with_model=$with_reranker
+if jq -e '[.agents[] | .brain.rerank // false | if type == "object" then (has("modelDir") | not) else . == true end] | any' "$plan_config" >/dev/null 2>&1; then with_model=1; fi
+if [ $with_model = 1 ] || jq -e '[.agents[] | .brain.rerank // false | (type == "object") or (. == true)] | any' "$plan_config" >/dev/null 2>&1; then with_reranker=1; fi
+
 # Dependencies of the installed copy: chrono-node (time-aware search) always; the ONNX runtime and
 # tokenizer only with the reranker. Bun's own, or omp's (a Bun binary) when bun is not on PATH.
-if jq -e '[.agents[] | .brain.rerank // false | if type == "object" then true else . == true end] | any' "$plan_config" >/dev/null 2>&1; then with_reranker=1; fi
 if command -v bun >/dev/null 2>&1; then bun_cmd=(bun); else bun_cmd=(env BUN_BE_BUN=1 omp); fi
 deps=(install --cwd "$SHARE" --production --frozen-lockfile --silent)
 if [ $with_reranker = 1 ]; then say "dependencies (with the reranker's ONNX runtime)"; else say "dependencies"; deps+=(--omit optional); fi
 act "${bun_cmd[@]}" "${deps[@]}" || warn "could not install the dependencies in $SHARE; time-aware search and the reranker stay off until they are"
-if [ $with_reranker = 1 ]; then
+if [ $with_model = 1 ]; then
 	say "reranker model -> $SHARE/models/hs-rerank-1"
-	act bash "$SHARE/scripts/fetch-reranker.sh" "$SHARE/models/hs-rerank-1" || warn "could not fetch the reranker model; brain_search runs without it"
+	act bash "$SHARE/scripts/fetch-reranker.sh" "$SHARE/models/hs-rerank-1" || warn "could not fetch and verify the reranker model; brain_search runs without it"
 fi
 
 if [ ${#only[@]} -eq 0 ]; then mapfile -t only < <(jq -r '.agents | keys[]' "$plan_config"); fi

@@ -232,14 +232,27 @@ doctor)
 	else bad "library folder missing: $library_dir"; fi
 	index="$library_root/.omp-bots/$agent.sqlite"
 	if [ -f "$index" ]; then info "brain index $index"; else info "brain index not built yet ($index; the agent builds it on start)"; fi
-	if [ "$(cfg '.agents[$a].brain.temporal // false')" = true ]; then
+	# Search options: on only for literal true (rerank: or an object of settings), as in the extension.
+	ttype=$(cfg '.agents[$a].brain.temporal | type')
+	rtype=$(cfg '.agents[$a].brain.rerank | type')
+	case "$ttype" in null|boolean) ;; *) bad "brain.temporal must be true or false (it is a $ttype); omp-bots refuses this config" ;; esac
+	case "$rtype" in null|boolean|object) ;; *) bad "brain.rerank must be true, false or an object (it is a $rtype); omp-bots refuses this config" ;; esac
+	if [ "$(cfg '.agents[$a].brain.temporal == true')" = true ]; then
 		if [ -d "$SHARE/node_modules/chrono-node" ]; then ok "time-aware search on"; else bad "time-aware search is on but chrono-node is missing in $SHARE/node_modules (run install.sh)"; fi
 	fi
-	rr=$(cfg '.agents[$a].brain.rerank // false | if type == "object" then (.modelDir // "") else (if . == true then "" else "off" end) end')
-	if [ "$rr" != off ]; then
-		model=$(expand "${rr:-$SHARE/models/hs-rerank-1}")
-		if [ -f "$model/onnx/model.onnx" ] && [ -f "$model/tokenizer.json" ] && [ -f "$model/config.json" ] && [ -d "$SHARE/node_modules/onnxruntime-node" ]; then ok "reranker on: model $model"
-		else bad "reranker is on but its model ($model) or ONNX runtime ($SHARE/node_modules) is missing; brain_search runs without it (run install.sh --reranker)"; fi
+	if [ "$rtype" = object ] || [ "$(cfg '.agents[$a].brain.rerank == true')" = true ]; then
+		custom=$(cfg '.agents[$a].brain.rerank | if type == "object" then (.modelDir // "") else "" end')
+		model=$(expand "${custom:-$SHARE/models/hs-rerank-1}")
+		problems=()
+		for f in onnx/model.onnx tokenizer.json config.json; do [ -f "$model/$f" ] || problems+=("$f missing"); done
+		# The installer-managed model counts only once its download was verified; a directory the owner chose is used as it is.
+		if [ "$model" = "$SHARE/models/hs-rerank-1" ] && [ ${#problems[@]} -eq 0 ] && [ ! -f "$model/.verified" ]; then problems+=("download not verified"); fi
+		# Both native modules, loaded the way the worker loads them (a separate process, omp's own Bun).
+		if ! (cd "$SHARE" && BUN_BE_BUN=1 timeout 60 "$OMP_BIN" -e 'await import("onnxruntime-node"); await import("@anush008/tokenizers")' >/dev/null 2>&1); then
+			problems+=("onnxruntime-node or @anush008/tokenizers does not load from $SHARE/node_modules")
+		fi
+		if [ ${#problems[@]} -eq 0 ]; then ok "reranker on: model $model"
+		else bad "reranker is on but cannot run: $(IFS=';'; echo "${problems[*]}"); brain_search runs without it (run install.sh --reranker)"; fi
 	fi
 	if [ -d "$pdir" ]; then ok "project dir $pdir"; else bad "project dir missing: $pdir"; fi
 	gl=$(expand "$(cfg '.agents[$a].env.GLAB_CONFIG_DIR // empty')")

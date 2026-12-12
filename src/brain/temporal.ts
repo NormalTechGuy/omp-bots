@@ -2,7 +2,7 @@
  * Time-aware search (`brain.temporal`), adapted from Hindsight (MIT,
  * `hindsight_api/engine/memories/pg/recall.py` and `engine/search/reranking.py`):
  *
- * - The calendar window a query names, relative to its `now` in the owner's
+ * - The calendar window a query names, relative to its `now`, in the owner's
  *   local days (`parseWindow`: chrono-node plus calendar rules; weeks run
  *   Monday–Sunday, windows never reach past today).
  * - Units dated inside the window, similarity-gated and spread over the
@@ -10,6 +10,12 @@
  *   points over 8 time buckets).
  * - Every result's score × `1 + 0.2·(proximity − 0.5)`, its closeness to the
  *   window (`windowProximity`, `proximityFactor`).
+ *
+ * All comparisons are in local wall-clock time ("wall ms": the local date and
+ * time read as if they were UTC). A window is whole local days; a unit's time
+ * is converted with the zone offset at that very instant (`wallTime`), so
+ * daylight-saving changes inside or between window and unit are exact; a
+ * bare date ("2025-06-10", a dated note) is that calendar day, not UTC midnight.
  *
  * chrono-node is loaded on first use, so a missing dependency turns the
  * feature off (`loadWindowParser` resolves undefined) instead of breaking
@@ -28,23 +34,23 @@ export const TEMPORAL_MIN_COS = 0.1;
 /** Hindsight `_TEMPORAL_ALPHA`. */
 const BOOST_ALPHA = 0.2;
 
-/** An inclusive window of whole local days. */
+/** An inclusive window of whole local days, in wall ms. */
 export interface TimeWindow {
 	/** First day, `YYYY-MM-DD` (local). */
 	start: string;
 	/** Last day, `YYYY-MM-DD` (local). */
 	end: string;
-	/** Local midnight starting `start` (ms since the epoch). */
+	/** Midnight starting `start`, wall ms. */
 	startMs: number;
-	/** Last millisecond of `end` (ms since the epoch). */
+	/** Last millisecond of `end`, wall ms. */
 	endMs: number;
 	/** The phrases the window came from. */
 	phrase: string;
 }
 
 /**
- * The window `text` names, seen at `nowMs` by someone whose clock is
- * `utcOffsetMinutes` ahead of UTC (default: this host's offset at `nowMs`).
+ * The window `text` names, seen at `nowMs` (epoch ms). `utcOffsetMinutes`
+ * fixes the owner's zone offset; default: this host's zone, DST included.
  */
 export type WindowParser = (text: string, nowMs: number, utcOffsetMinutes?: number) => TimeWindow | undefined;
 
@@ -55,13 +61,33 @@ export function loadWindowParser(): Promise<WindowParser | undefined> {
 	// Dynamic on purpose: an installed copy without its node_modules must still load the extension;
 	// a static import would fail the whole extension instead of turning this feature off.
 	parser ??= import("chrono-node").then(
-		chrono => (text: string, nowMs: number, off?: number) => parseWindow(chrono, text, nowMs, off ?? -new Date(nowMs).getTimezoneOffset()),
+		chrono => (text: string, nowMs: number, off?: number) => parseWindow(chrono, text, toWall(nowMs, off)),
 		() => undefined,
 	);
 	return parser;
 }
 
-/** Day span: midnights (in shifted local time) of the first and last day. */
+/** Epoch ms → wall ms with a fixed offset, or this host's offset at that instant. */
+function toWall(ms: number, utcOffsetMinutes?: number): number {
+	return ms + (utcOffsetMinutes ?? -new Date(ms).getTimezoneOffset()) * 60_000;
+}
+
+const BARE_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/**
+ * A unit's time (`ts`) in wall ms: a bare date is that local calendar day
+ * (its midnight); a time with a zone is converted with the offset at that
+ * instant (`utcOffsetMinutes` fixed, or this host's zone); a time without a
+ * zone already is local. Undefined when it does not parse.
+ */
+export function wallTime(ts: string, utcOffsetMinutes?: number): number | undefined {
+	const d = BARE_DATE.exec(ts);
+	if (d) return Date.UTC(Number(d[1]), Number(d[2]) - 1, Number(d[3]));
+	const ms = Date.parse(ts);
+	return Number.isFinite(ms) ? toWall(ms, utcOffsetMinutes) : undefined;
+}
+
+/** Day span: midnights (wall ms) of the first and last day. */
 interface Span {
 	from: number;
 	to: number;
@@ -83,24 +109,33 @@ const NOT_A_WINDOW = /^(right now|now|currently|current)$/i;
 const ROLLING = /\b(?:last|past)\s+(?:(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|few|couple(?: of)?)\s+)?(day|week|month|year)s?\b/i;
 /** A bare year chrono leaves alone: "in 2023", "during 2024". */
 const BARE_YEAR = /\b(?:in|during|throughout|since)\s+((?:19|20)\d\d)\b/gi;
+/** Words that place a phrase on the calendar when chrono certifies no date part (relative days, periods). */
+const CALENDAR_WORDS = /\b(today|tonight|yesterday|tomorrow|morning|afternoon|evening|night|ago|day|days|week|weeks|weekend|month|months|year|years)\b/;
+/** Units below a day: "after 3 seconds", "in 2 hours" are not periods. */
+const SUB_DAY = /\b(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours)\b/;
+/** Numbers with a slash and no year read like fractions or ratios ("3/5 tests"), not dates. */
+const SLASH_PAIR = /^\d{1,2}\/\d{1,2}$/;
+/** A weekday said to be ahead ("next Monday", "this Friday", "coming Tuesday"). */
+const AHEAD = /\b(next|coming|upcoming|this)\b/;
 
 /**
  * The calendar window `text` restricts its events to, or undefined when it
- * names none. Arithmetic over dates ("how many days ago did I …") is not a
- * window; neither is "now", a time of day alone, or a window entirely after
- * today (nothing is dated later than now). Several dates give their hull;
- * "<month> last year" and "between X and Y" combine; "since/after X" runs to
- * today; "before X" is not a window. Windows end at today at the latest
- * ("this month" = the 1st through today; "earlier this week/month" ends
- * yesterday). Days are the local days of `utcOffsetMinutes`: the clock is
- * shifted so that UTC fields read local time, and the window shifted back.
+ * names none. Only phrases with calendar evidence count: a certain day,
+ * month, year or weekday, or a day-level word ("yesterday", "3 days ago");
+ * a clock time alone ("at 10:30", "the 9:16 layout"), a duration below a day
+ * ("after 3 seconds") and a slash pair without a year ("3/5 tests") do not.
+ * Arithmetic over dates ("how many days ago did I …") is not a window;
+ * neither is "now" or a window entirely after today (nothing is dated later
+ * than now). Several dates give their hull; "<month> last year" and
+ * "between X and Y" combine; "since/after X" runs to today; "before X" is
+ * not a window. Windows end at today at the latest ("this month" = the 1st
+ * through today; "earlier this week/month" ends yesterday). `nowWall` is the
+ * query time in wall ms; the window is in wall ms too.
  */
-export function parseWindow(chrono: typeof Chrono, text: string, nowMs: number, utcOffsetMinutes: number): TimeWindow | undefined {
-	if (!Number.isFinite(nowMs)) return undefined;
-	const shift = utcOffsetMinutes * 60_000;
-	const local = nowMs + shift;
-	const today = dayOf(local);
-	const results = chrono.casual.parse(text, { instant: new Date(local), timezone: 0 });
+export function parseWindow(chrono: typeof Chrono, text: string, nowWall: number): TimeWindow | undefined {
+	if (!Number.isFinite(nowWall)) return undefined;
+	const today = dayOf(nowWall);
+	const results = chrono.casual.parse(text, { instant: new Date(nowWall), timezone: 0 });
 	const spans: { span: Span; index: number; length: number; yearOnly?: number; noYear?: boolean }[] = [];
 	for (const r of results) {
 		if (NOT_A_WINDOW.test(r.text.trim())) continue;
@@ -142,8 +177,8 @@ export function parseWindow(chrono: typeof Chrono, text: string, nowMs: number, 
 	return {
 		start: isoDay(from),
 		end: isoDay(to),
-		startMs: from - shift,
-		endMs: to + DAY_MS - 1 - shift,
+		startMs: from,
+		endMs: to + DAY_MS - 1,
 		phrase: spans.map(s => text.slice(s.index, s.index + s.length)).join(" … "),
 	};
 }
@@ -159,10 +194,14 @@ function dateOf(c: Chrono.ParsedComponents): number {
 	return Date.UTC(c.get("year") ?? 1970, (c.get("month") ?? 1) - 1, c.get("day") ?? 1);
 }
 
-/** One chrono result's day span, by what the phrase names. */
+/** One chrono result's day span, by what the phrase names; undefined when it is no calendar period. */
 function resultSpan(r: Chrono.ParsedResult, text: string, today: number): { span: Span; yearOnly?: number; noYear?: boolean } | undefined {
 	const t = r.text.toLowerCase();
 	const c = r.start;
+	const known = (k: Chrono.Component) => c.isCertain(k);
+	// Calendar evidence: a clock time, a duration below a day or a slash pair without a year is not a period.
+	if (SUB_DAY.test(t) || SLASH_PAIR.test(t.trim())) return undefined;
+	if (!known("day") && !known("month") && !known("year") && !known("weekday") && !CALENDAR_WORDS.test(t)) return undefined;
 	const monday = mondayOf(today);
 	const before = text.slice(Math.max(0, r.index - 10), r.index).toLowerCase();
 	const earlier = /\bearlier\s+$/.test(before);
@@ -183,7 +222,6 @@ function resultSpan(r: Chrono.ParsedResult, text: string, today: number): { span
 		const w = mondayOf(dateOf(c)); // "two weeks ago", "next week"
 		return { span: { from: w, to: w + 6 * DAY_MS } };
 	}
-	const known = (k: Chrono.Component) => c.isCertain(k);
 	if (/\bmonths?\b/.test(t)) {
 		const d = new Date(dateOf(c));
 		const span = monthSpan(d.getUTCFullYear(), d.getUTCMonth());
@@ -199,10 +237,18 @@ function resultSpan(r: Chrono.ParsedResult, text: string, today: number): { span
 		const b = dateOf(r.end);
 		return { span: { from: Math.min(a, b), to: Math.max(a, b) }, noYear: !known("year") };
 	}
-	if (known("day") || known("weekday") || !known("month")) {
-		// A day: explicit, relative ("3 days ago", "yesterday", "last Tuesday") or implied ("this morning").
+	if (known("weekday") && !known("day")) {
+		// A weekday alone: one said to be ahead ("next Monday") is no past period; a bare one is the latest such day.
 		let d = dateOf(c);
-		if (!known("year") && d > today) d = Date.UTC(new Date(d).getUTCFullYear() - 1, new Date(d).getUTCMonth(), new Date(d).getUTCDate());
+		if (d > today && AHEAD.test(t)) return undefined;
+		while (d > today) d -= 7 * DAY_MS;
+		return { span: { from: d, to: d } };
+	}
+	if (known("day") || !known("month")) {
+		// A day: explicit or relative ("3 days ago", "yesterday at 8", "tonight", "this morning").
+		let d = dateOf(c);
+		// A month and day without a year that would lie ahead is last year's.
+		if (known("month") && !known("year") && d > today) d = Date.UTC(new Date(d).getUTCFullYear() - 1, new Date(d).getUTCMonth(), new Date(d).getUTCDate());
 		return { span: { from: d, to: d }, noYear: !known("year") };
 	}
 	// A month without a day: the whole month; without a year, the latest one not after today.

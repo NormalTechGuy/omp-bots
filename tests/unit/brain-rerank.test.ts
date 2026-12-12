@@ -2,9 +2,9 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BrainIndex, type IndexRerank, type SearchSource } from "../../src/brain/index";
-import { missingModelFiles, WorkerReranker } from "../../src/brain/rerank";
+import { modelProblems, RerankTimeout, scoreOrFallback, VERIFIED_MARK, WorkerReranker } from "../../src/brain/rerank";
 import { ContextService } from "../../src/brain/service";
-import { brainSettings } from "../../src/core/config";
+import { brainSettings, ConfigError, parseConfig } from "../../src/core/config";
 import { DEFAULT_RERANK, type RerankEvent, type Reranker, type SearchQuery, type Unit, type UnitDraft } from "../../src/core/types";
 import { ConceptEmbedder, DirLibrary, removeTempDirs, tempDir } from "./brain-fixtures";
 
@@ -153,10 +153,21 @@ describe("reranked manual search", () => {
 		await service.search({ text: "canary rollout", auto: true });
 		expect(tag.calls).toHaveLength(1);
 	});
+
+	test("documents that cannot be read leave the results as they are, traced as a fallback", async () => {
+		const tag = new TagReranker();
+		const events: RerankEvent[] = [];
+		const { a, b } = await pair(corpus, { reranker: tag, candidates: 20, onEvent: e => events.push(e) });
+		const unreadable: SearchSource = { rerankDocs: () => Promise.reject(new Error("EACCES: permission denied, open 'PM/Notes/x.md'")) };
+		expect(await b.search({ ...q, limit: 1 }, unreadable)).toEqual(await a.search({ ...q, limit: 1 }));
+		expect(tag.calls).toHaveLength(0);
+		expect(events).toEqual([{ scored: 0, ms: expect.any(Number), cold: false, fallback: "error", error: "documents: EACCES: permission denied, open 'PM/Notes/x.md'" }]);
+	});
 });
 
 describe("settings", () => {
 	const env = { HOME: "/home/u", XDG_DATA_HOME: "/data" };
+	const config = (brain: unknown) => JSON.stringify({ agents: { pm: { name: "PM", projects: {}, brain } } });
 	test("both features are off unless the agent turns them on", () => {
 		expect(brainSettings(undefined, env)).toMatchObject({ rerank: false, temporal: false });
 		expect(brainSettings({ rerank: false, temporal: false }, env)).toMatchObject({ rerank: false, temporal: false });
@@ -168,9 +179,36 @@ describe("settings", () => {
 		});
 		expect(brainSettings({ rerank: { candidates: 30, modelDir: "~/m" } }, env).rerank).toEqual({ ...DEFAULT_RERANK, candidates: 30, modelDir: "/home/u/m" });
 	});
-	test("a model directory without the model files is reported", () => {
+	test("only true (or a settings object) turns an option on; other values and bad limits are refused by name", () => {
+		expect(parseConfig(config({ temporal: true, rerank: { candidates: 30, idleMinutes: 0.5 } })).agents.pm?.brain).toEqual({ temporal: true, rerank: { candidates: 30, idleMinutes: 0.5 } });
+		expect(parseConfig(config({ temporal: false, rerank: false })).agents.pm?.brain).toEqual({ temporal: false, rerank: false });
+		const refused: [unknown, string][] = [
+			[{ temporal: "false" }, 'brain.temporal must be true or false, not "false"'],
+			[{ rerank: "true" }, 'brain.rerank must be true, false or an object of settings, not "true"'],
+			[{ rerank: 1 }, "brain.rerank must be true, false or an object of settings, not 1"],
+			[{ rerank: { candidates: 0 } }, "brain.rerank.candidates must be a whole number from 1 to 100, not 0"],
+			[{ rerank: { timeoutMs: 2.5 } }, "brain.rerank.timeoutMs must be a whole number from 100 to 60000, not 2.5"],
+			[{ rerank: { maxTokens: "512" } }, 'brain.rerank.maxTokens must be a whole number from 16 to 8192, not "512"'],
+			[{ rerank: { modelDir: "" } }, "brain.rerank.modelDir must be a directory path"],
+			[{ rerank: { candidate: 20 } }, 'brain.rerank has an unknown setting "candidate"'],
+			["on", "brain must be an object"],
+		];
+		for (const [brain, message] of refused) {
+			expect(() => parseConfig(config(brain), "cfg")).toThrow(ConfigError);
+			expect(() => parseConfig(config(brain), "cfg")).toThrow(message);
+		}
+	});
+	test("the model can be used only with every file, and the managed one only once verified", () => {
 		const dir = tempDir("rerank-model");
-		expect(missingModelFiles(dir)).toEqual(["onnx/model.onnx", "tokenizer.json", "config.json"]);
+		expect(modelProblems(dir, false)).toEqual(["onnx/model.onnx is missing", "tokenizer.json is missing", "config.json is missing"]);
+		fs.mkdirSync(path.join(dir, "onnx"));
+		for (const f of ["onnx/model.onnx", "config.json"]) fs.writeFileSync(path.join(dir, f), "x");
+		expect(modelProblems(dir, false)).toEqual(["tokenizer.json is missing"]);
+		fs.writeFileSync(path.join(dir, "tokenizer.json"), "x");
+		expect(modelProblems(dir, false)).toEqual([]);
+		expect(modelProblems(dir, true)).toEqual(["the download was not verified (rerun install.sh --reranker)"]);
+		fs.writeFileSync(path.join(dir, VERIFIED_MARK), "x");
+		expect(modelProblems(dir, true)).toEqual([]);
 	});
 });
 
@@ -228,6 +266,66 @@ for await (const c of Bun.stdin.stream()) {
 		await w.close();
 	});
 
+	test("an executable that cannot be spawned fails once, then rests for the back-off", async () => {
+		const w = new WorkerReranker({ cmd: ["/nonexistent/omp-bots-test-binary"], model: "none" });
+		await expect(w.score("q", ["x"])).rejects.toThrow("could not be started");
+		await expect(w.score("q", ["x"])).rejects.toThrow("unavailable");
+		expect(w.starts).toBe(0);
+	});
+
+	/** The reviewer's stalling worker: ready, then never answers. */
+	const stalling = () => [process.execPath, "-e", "console.log(JSON.stringify({ready:true}));setInterval(()=>{},1000)"];
+
+	test("a ready worker that stalls is stopped at the caller's deadline; every waiting call fails; it rests, then starts again", async () => {
+		let now = 1_000_000;
+		const w = new WorkerReranker({ cmd: stalling(), model: "stall", retryMs: 60_000, now: () => now });
+		// Two calls wait on one stalled worker (it is ready well within the 1 s deadline, then never answers).
+		const calls = [w.score("q", ["a"], 1_000), w.score("q", ["b"], 1_000)];
+		const pid = w.pid;
+		const exited = w.exited;
+		expect(pid).toBeNumber();
+		const settled = await Promise.allSettled(calls);
+		expect(settled.map(s => s.status === "rejected" && s.reason instanceof RerankTimeout)).toEqual([true, true]);
+		expect(w.pid).toBeUndefined();
+		await exited; // the stalled process was killed and has exited
+		expect(w.starts).toBe(1);
+		await expect(w.score("q", ["x"], 1_000)).rejects.toThrow("unavailable");
+		expect(w.starts).toBe(1);
+		now += 60_000;
+		await expect(w.score("q", ["c"], 1_000)).rejects.toBeInstanceOf(RerankTimeout);
+		expect(w.starts).toBe(2);
+		await w.close();
+	});
+
+	test("through scoreOrFallback: one timeout stops the worker, the next calls fall back at once without a new start", async () => {
+		const w = new WorkerReranker({ cmd: stalling(), model: "stall" });
+		const events: RerankEvent[] = [];
+		const rr = { reranker: w, timeoutMs: 35, coldTimeoutMs: 1_500, onEvent: (e: RerankEvent) => events.push(e) };
+		for (let i = 0; i < 3; i++) expect(await scoreOrFallback(rr, "q", async () => ["d"])).toBeUndefined();
+		expect(events.map(e => [e.cold, e.fallback])).toEqual([
+			[true, "timeout"],
+			[true, "error"],
+			[true, "error"],
+		]);
+		expect(events[1]?.error).toContain("unavailable");
+		expect(w.starts).toBe(1);
+		expect(w.pid).toBeUndefined();
+		await w.close();
+	});
+
+	test("a worker still loading at the deadline is stopped before any request is sent to it", async () => {
+		const file = path.join(tempDir("rerank-worker"), "requests.log");
+		const slow = script(`
+import * as fs from "node:fs";
+setTimeout(() => process.stdout.write(JSON.stringify({ ready: true }) + "\\n"), 5000);
+for await (const c of Bun.stdin.stream()) fs.appendFileSync(${JSON.stringify(file)}, new TextDecoder().decode(c));`);
+		const w = new WorkerReranker({ cmd: slow, model: "slow" });
+		await expect(w.score("q", ["x"], 150)).rejects.toBeInstanceOf(RerankTimeout);
+		expect(w.pid).toBeUndefined();
+		expect(fs.existsSync(file)).toBe(false);
+		await w.close();
+	});
+
 	test("close stops a running worker", async () => {
 		const w = new WorkerReranker({ cmd: lengthWorker(60_000), model: "len" });
 		await w.score("q", ["a"]);
@@ -239,8 +337,9 @@ for await (const c of Bun.stdin.stream()) {
 
 	// The model is not part of the repository; this check runs where install.sh --reranker put it.
 	const modelDir = process.env.OMP_BOTS_RERANK_MODEL_DIR ?? path.join(process.env.HOME ?? "", ".local/share/omp-bots/models/hs-rerank-1");
-	test.skipIf(missingModelFiles(modelDir).length > 0)("the real worker scores hs-rerank-1 probabilities with one sigmoid", async () => {
-		const worker = path.join(import.meta.dir, "../../src/brain/rerank-worker.ts");
+	const worker = path.join(import.meta.dir, "../../src/brain/rerank-worker.ts");
+	const withModel = test.skipIf(modelProblems(modelDir, false).length > 0);
+	withModel("the real worker scores hs-rerank-1 probabilities with one sigmoid", async () => {
 		const w = new WorkerReranker({ cmd: [process.execPath, worker, "--model-dir", modelDir, "--threads", "2"], model: "hs-rerank-1" });
 		try {
 			const [hit, miss] = await w.score("What degree did I graduate with?", [
@@ -252,5 +351,29 @@ for await (const c of Bun.stdin.stream()) {
 		} finally {
 			await w.close();
 		}
+	}, 30_000);
+
+	withModel("the real worker drops a request whose deadline has passed and exits at once when its parent goes away mid-work", async () => {
+		const child = Bun.spawn([process.execPath, worker, "--model-dir", modelDir, "--threads", "2"], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+		const lines: string[] = [];
+		const reading = (async () => {
+			const dec = new TextDecoder();
+			for await (const chunk of child.stdout) lines.push(...dec.decode(chunk).split("\n").filter(Boolean));
+		})();
+		while (!lines.length) await Bun.sleep(50); // real wait on purpose: the model load of a real process
+		child.stdin.write(`${JSON.stringify({ id: 1, query: "q", docs: ["d"], deadline: Date.now() - 1 })}\n`);
+		child.stdin.flush();
+		while (lines.length < 2) await Bun.sleep(20);
+		expect(JSON.parse(lines[1] as string)).toEqual({ id: 1, error: "deadline passed before scoring" });
+		// A long request, then the parent's end of stdin closes before it is answered.
+		const docs = Array.from({ length: 40 }, (_, i) => `Doc ${i}\n${"words about deploys and releases ".repeat(60)}`);
+		child.stdin.write(`${JSON.stringify({ id: 2, query: "deploy", docs })}\n`);
+		child.stdin.flush();
+		const t0 = performance.now();
+		child.stdin.end();
+		expect(await child.exited).toBe(0);
+		expect(performance.now() - t0).toBeLessThan(1_000);
+		await reading;
+		expect(lines).toHaveLength(2);
 	}, 30_000);
 });

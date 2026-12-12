@@ -1,7 +1,8 @@
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
+import { noteUnits } from "../../src/brain/adapters";
 import { BrainIndex } from "../../src/brain/index";
-import { loadWindowParser, proximityFactor, type TemporalCandidate, temporalEntries, type WindowParser, windowProximity } from "../../src/brain/temporal";
+import { loadWindowParser, proximityFactor, type TemporalCandidate, temporalEntries, type TimeWindow, type WindowParser, wallTime, windowProximity } from "../../src/brain/temporal";
 import type { Embedder, SearchQuery, UnitDraft } from "../../src/core/types";
 import { removeTempDirs, tempDir } from "./brain-fixtures";
 
@@ -47,15 +48,89 @@ describe("windows named in a query", () => {
 		expect(w("What have I bought since May 20?")).toEqual(["2025-05-20", "2025-06-11"]);
 		expect(w("What did I buy before May 20?")).toBeUndefined();
 	});
-	test("days are the owner's local days: late evening west of UTC is still that day there", () => {
+	test("phrases without calendar evidence are no period", () => {
+		expect(w("Find the regression in 3/5 tests")).toBeUndefined();
+		expect(w("Use the 9:16 layout for the video")).toBeUndefined();
+		expect(w("Let's meet at 10:30")).toBeUndefined();
+		expect(w("Retry after 3 seconds")).toBeUndefined();
+		expect(w("It finished in 2 hours")).toBeUndefined();
+	});
+	test("weekdays: one said to be ahead is no period; a bare one is the latest such day, never a year back", () => {
+		expect(w("What is planned for next Monday?")).toBeUndefined();
+		expect(w("What happens this Friday?")).toBeUndefined();
+		expect(w("What did we ship on Friday?")).toEqual(["2025-06-06", "2025-06-06"]);
+		expect(w("What did we ship last Friday?")).toEqual(["2025-06-06", "2025-06-06"]);
+		expect(w("Who did I call on Monday?")).toEqual(["2025-06-09", "2025-06-09"]);
+	});
+	test("positive controls keep working: a day with a clock time, month and day", () => {
+		expect(w("What did I write yesterday at 8?")).toEqual(["2025-06-10", "2025-06-10"]);
+		expect(w("What happened on May 1?")).toEqual(["2025-05-01", "2025-05-01"]);
+		expect(w("Notes from the 4th of July")).toEqual(["2024-07-04", "2024-07-04"]);
+		expect(w("What did we decide on 3/5/2025?")).toEqual(["2025-03-05", "2025-03-05"]);
+	});
+	test("a fixed offset: late evening west of UTC is still that day there", () => {
 		// 2025-06-12 01:30 UTC is 2025-06-11 20:30 at UTC−5.
 		const late = at("2025-06-12T01:30:00Z");
-		const utc = parse("What did I eat yesterday?", late, 0);
-		const local = parse("What did I eat yesterday?", late, -300);
-		expect([utc?.start, local?.start]).toEqual(["2025-06-11", "2025-06-10"]);
-		// The local window covers local midnight to midnight, i.e. 05:00 UTC to 04:59:59.999 UTC the next day.
-		expect(local?.startMs).toBe(at("2025-06-10T05:00:00Z"));
-		expect(local?.endMs).toBe(at("2025-06-11T05:00:00Z") - 1);
+		expect([parse("What did I eat yesterday?", late, 0)?.start, parse("What did I eat yesterday?", late, -300)?.start]).toEqual(["2025-06-11", "2025-06-10"]);
+	});
+});
+
+describe("local calendar days in the host's zone (America/New_York)", () => {
+	const tz = process.env.TZ;
+	beforeAll(() => {
+		process.env.TZ = "America/New_York";
+	});
+	afterAll(() => {
+		if (tz === undefined) delete process.env.TZ;
+		else process.env.TZ = tz;
+	});
+	/** Whether a unit time falls in the window, as the index decides it. */
+	const inside = (w: TimeWindow | undefined, ts: string) => {
+		const t = wallTime(ts);
+		return w !== undefined && t !== undefined && t >= w.startMs && t <= w.endMs;
+	};
+	test("a note dated only by day is that calendar day: yesterday at 14:00 EDT selects June 10, not June 11", () => {
+		const w = parse("What did I note yesterday?", at("2025-06-11T18:00:00Z"));
+		expect([w?.start, w?.end]).toEqual(["2025-06-10", "2025-06-10"]);
+		const day = (rel: string) => noteUnits({ fm: null, body: "A note.", hash: "h", mtimeMs: 0 }, rel, "PM")[0]?.ts as string;
+		expect(day("PM/Notes/2025-06-10.md")).toBe("2025-06-10");
+		expect(inside(w, day("PM/Notes/2025-06-10.md"))).toBe(true);
+		expect(inside(w, day("PM/Notes/2025-06-11.md"))).toBe(false);
+		expect(inside(w, day("PM/Notes/2025-06-09.md"))).toBe(false);
+	});
+	test("instants are placed by their own offset across the March change (DST starts March 9, 2025)", () => {
+		const w = parse("What happened yesterday?", at("2025-03-10T12:00:00Z"));
+		expect([w?.start, w?.end]).toEqual(["2025-03-09", "2025-03-09"]);
+		expect(inside(w, "2025-03-09T04:30:00Z")).toBe(false); // March 8, 23:30 EST
+		expect(inside(w, "2025-03-09T05:30:00Z")).toBe(true); // March 9, 00:30 EST
+		expect(inside(w, "2025-03-10T03:30:00Z")).toBe(true); // March 9, 23:30 EDT
+		expect(inside(w, "2025-03-10T04:30:00Z")).toBe(false); // March 10, 00:30 EDT
+	});
+	test("instants are placed by their own offset across the November change (DST ends November 2, 2025)", () => {
+		const w = parse("What happened yesterday?", at("2025-11-03T12:00:00Z"));
+		expect([w?.start, w?.end]).toEqual(["2025-11-02", "2025-11-02"]);
+		expect(inside(w, "2025-11-02T03:30:00Z")).toBe(false); // November 1, 23:30 EDT
+		expect(inside(w, "2025-11-02T04:30:00Z")).toBe(true); // November 2, 00:30 EDT
+		expect(inside(w, "2025-11-03T04:30:00Z")).toBe(true); // November 2, 23:30 EST
+		expect(inside(w, "2025-11-03T05:30:00Z")).toBe(false); // November 3, 00:30 EST
+	});
+	test("a winter period asked about in summer uses winter's offset at its edges", () => {
+		const w = parse("What did we do in January?", at("2025-06-11T18:00:00Z"));
+		expect([w?.start, w?.end]).toEqual(["2025-01-01", "2025-01-31"]);
+		expect(inside(w, "2025-01-01T04:30:00Z")).toBe(false); // December 31, 23:30 EST
+		expect(inside(w, "2025-01-01T05:30:00Z")).toBe(true); // January 1, 00:30 EST
+		expect(inside(w, "2025-02-01T04:30:00Z")).toBe(true); // January 31, 23:30 EST
+		expect(inside(w, "2025-02-01T05:30:00Z")).toBe(false); // February 1, 00:30 EST
+		expect(inside(w, "2025-01-15 09:00")).toBe(true); // written without a zone: already local
+	});
+	test("the index finds yesterday's day-dated note, not today's", async () => {
+		const q = "What did I write yesterday?";
+		const body: Record<string, string> = { "2025-06-10": "Groceries for the week.", "2025-06-11": "Garden plans for spring." };
+		const notes = Object.entries(body).map(([d, text]) => noteUnits({ fm: null, body: text, hash: d, mtimeMs: 0 }, `PM/Notes/${d}.md`, "PM")[0] as UnitDraft);
+		// Library notes are embedded as title, blank line, text.
+		const index = await indexWith(notes, { [q]: [1, 0], [`2025-06-10\n\n${body["2025-06-10"]}`]: cosVec(0.2), [`2025-06-11\n\n${body["2025-06-11"]}`]: cosVec(0.2) }, {});
+		const hits = await index.search({ text: q, now: "2025-06-11T18:00:00Z" });
+		expect(hits.map(h => h.unit.id)).toEqual(["l:PM/Notes/2025-06-10.md"]);
 	});
 });
 
@@ -111,7 +186,7 @@ afterEach(() => {
 	for (const i of open.splice(0)) i.close();
 });
 
-async function indexWith(units: UnitDraft[], table: Record<string, [number, number]>, temporal?: { utcOffsetMinutes: number }): Promise<BrainIndex> {
+async function indexWith(units: UnitDraft[], table: Record<string, [number, number]>, temporal?: { utcOffsetMinutes?: number }): Promise<BrainIndex> {
 	const index = new BrainIndex({ dbPath: path.join(tempDir("temporal"), "i.sqlite"), embedder: new TableEmbedder(table), ...(temporal ? { temporal } : {}) });
 	open.push(index);
 	await index.upsert(units);

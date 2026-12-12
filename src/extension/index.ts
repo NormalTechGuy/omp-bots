@@ -11,12 +11,12 @@ import { getActiveProfile } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BrainIndex, type IndexRerank } from "../brain/index";
-import { missingModelFiles, WorkerReranker } from "../brain/rerank";
+import { modelProblems, WorkerReranker } from "../brain/rerank";
 import { ContextService, formatBundle } from "../brain/service";
 import { buildFold } from "../context/fold";
 import { findByPointer } from "../context/recall";
 import { decideCut, latestCut, messageChars, projectView } from "../context/view";
-import { loadConfig, resolveIdentity, stateRoot } from "../core/config";
+import { defaultModelDir, loadConfig, resolveIdentity, stateRoot } from "../core/config";
 import { CUT_ENTRY_TYPE, type CutRecord, type Identity, type ImageBlock, type ModelCaller, type Msg, type RerankSettings, type SessionEntryLike } from "../core/types";
 import { OmpWorkerEmbedder } from "../embed/omp-worker";
 import { commitLibrary } from "../library/git";
@@ -123,13 +123,14 @@ function trace(event: string, data?: Record<string, unknown>): void {
 /**
  * The reranker for brain_search: a worker process run by this omp's own
  * executable (a Bun binary, BUN_BE_BUN=1), or undefined with a notice when the
- * model files are missing (search then keeps its usual order).
+ * model cannot be used (search then keeps its usual order): files missing, or
+ * the installer-managed model not verified.
  */
 function rerankerFor(s: RerankSettings, ctx: ExtensionContext): IndexRerank | undefined {
-	const missing = missingModelFiles(s.modelDir);
-	if (missing.length) {
-		trace("rerank:off", { modelDir: s.modelDir, missing });
-		ctx.ui?.notify?.(`omp-bots: brain.rerank is on but ${missing.join(", ")} is missing in ${s.modelDir}; searching without it (install.sh --reranker fetches the model)`, "warning");
+	const problems = modelProblems(s.modelDir, path.resolve(s.modelDir) === path.resolve(defaultModelDir()));
+	if (problems.length) {
+		trace("rerank:off", { modelDir: s.modelDir, problems });
+		ctx.ui?.notify?.(`omp-bots: brain.rerank is on but the model in ${s.modelDir} cannot be used (${problems.join("; ")}); searching without it`, "warning");
 		return undefined;
 	}
 	const worker = path.join(import.meta.dir, "..", "brain", "rerank-worker.ts");

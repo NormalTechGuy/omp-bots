@@ -43,8 +43,9 @@ git clone https://github.com/NormalTechGuy/omp-bots ~/Projects/omp-bots && cd ~/
   `omp-pm-auth-broker.service` from an earlier install is already running, it is reused;
 - links the Tern plugin when `tern` is on your PATH (skip with `--no-tern`);
 - with `--reranker`, or when an agent in the config turns on `brain.rerank`, also installs the
-  reranker's ONNX runtime (~300 MB) and downloads its model (~195 MB, checked against pinned
-  hashes) to `~/.local/share/omp-bots/models/hs-rerank-1`;
+  reranker's ONNX runtime (~300 MB) and, unless every such agent names its own `modelDir`,
+  downloads its model (~195 MB, checked against pinned hashes; a file that does not match is set
+  aside in `.rejected/`) to `~/.local/share/omp-bots/models/hs-rerank-1`;
 - ends with `omp-bots doctor`.
 
 Files it replaces are backed up under `~/.local/state/omp-bots/backups/<timestamp>/`.
@@ -83,31 +84,39 @@ agent is another entry under `agents`, with its template under `agents/<template
 
 ### Search options
 
-Two search options are off until you turn them on under the agent's `brain`:
+Two search options are off until you turn them on under the agent's `brain` (only the value
+`true`, or for `rerank` an object of settings, turns one on; omp-bots refuses other values such as
+`"true"` and says which):
 
 ```json
 "agents": { "pm": { "brain": { "temporal": true, "rerank": true } } }
 ```
 
 - **`temporal`**: time-aware search. When a search, or the owner's message that automatic recall
-  answers, names a period ("last week", "yesterday", "in March", "since May 20", "between May 1
-  and May 5"), what was said or written in that period is found even when its wording differs,
-  and results closer to the period rank higher. Periods are your local days; "now", "currently"
-  or a question such as "how many days ago…" name no period. It costs well under a millisecond
-  per search and no memory.
+  answers, names a period ("last week", "yesterday", "last Friday", "in March", "since May 20",
+  "between May 1 and May 5"), what was said or written in that period is found even when its
+  wording differs, and results closer to the period rank higher. Periods are your local calendar
+  days (daylight saving included); a note dated only by day counts for that day. "Now",
+  "currently", a clock time ("at 10:30"), a duration ("after 3 seconds"), "3/5 tests", a weekday
+  ahead ("next Monday") or a question such as "how many days ago…" name no period. It needs no
+  model; its cost grows with the query and with how much of the index is dated inside the period
+  (it reads those units and compares them with the query).
 - **`rerank`**: a local reranker model ([hs-rerank-1](https://huggingface.co/hindsight-ai/hs-rerank-1))
   reads the search query together with each of the top 20 results of `brain_search` and puts the most
   relevant first. It only changes the agent's own searches, never the recall added to your
   messages. It runs in a separate process that starts on the first search (about 2 seconds) and
   stops after 10 minutes without one, so it uses no memory between conversations (about 0.7 GB
-  while it runs). A search waits at most 2 seconds for it (6 seconds when it has to start);
-  if it is late, missing or fails, results come in their usual order. It needs
-  `./install.sh --reranker` (or rerun `./install.sh` after turning it on). Fine tuning:
+  while it runs). Scoring gets at most 2 seconds (6 seconds when the process has to start; reading
+  the result texts comes on top); a process that misses that limit is stopped and the reranker
+  rests for 10 minutes. Whenever it is late, missing, unverified or fails, results come in their
+  usual order. It needs `./install.sh --reranker` (or rerun `./install.sh` after turning it on),
+  which downloads the model and uses it only once every file matched its pinned hash. Fine tuning:
   `"rerank": {"candidates": 20, "timeoutMs": 2000, "coldTimeoutMs": 6000, "idleMinutes": 10,
-  "threads": 4, "maxTokens": 512, "modelDir": "~/…"}`.
+  "threads": 4, "maxTokens": 512, "modelDir": "~/…"}`; a `modelDir` of your own is used as it is.
 
-Both take effect at the agent's next start. Set `OMP_BOTS_TRACE` (see Development) to see each
-reranked search (`rerank` lines: pairs scored, time, cold start, fallback).
+Both take effect at the agent's next start; `omp-bots doctor` says whether each one can run. Set
+`OMP_BOTS_TRACE` (see Development) to see each reranked search (`rerank` lines: pairs scored, time,
+cold start, fallback).
 
 ## The agent's SOUL
 

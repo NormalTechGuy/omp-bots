@@ -19,32 +19,55 @@ import type { RerankEvent, Reranker } from "../core/types";
 
 /** Characters of a unit's text in a reranked pair (around the query terms). */
 export const PAIR_EXCERPT_CHARS = 1500;
-/** Files of a model directory the worker needs. */
 export const MODEL_FILES = ["onnx/model.onnx", "tokenizer.json", "config.json"] as const;
+/** Marker scripts/fetch-reranker.sh writes once every pinned file matched its hash. */
+export const VERIFIED_MARK = ".verified";
 
-/** Model files missing from `modelDir` (empty when the reranker can run). */
-export function missingModelFiles(modelDir: string): string[] {
-	return MODEL_FILES.filter(f => !fs.existsSync(path.join(modelDir, f)));
+/**
+ * Why the model in `modelDir` cannot be used (empty when it can): missing
+ * files, and for the installer-managed directory (`managed`) a missing
+ * verification mark (a failed or interrupted download). A directory the
+ * owner chose is used as it is.
+ */
+export function modelProblems(modelDir: string, managed: boolean): string[] {
+	const out: string[] = MODEL_FILES.filter(f => !fs.existsSync(path.join(modelDir, f))).map(f => `${f} is missing`);
+	if (managed && out.length === 0 && !fs.existsSync(path.join(modelDir, VERIFIED_MARK))) out.push("the download was not verified (rerun install.sh --reranker)");
+	return out;
 }
 
 /**
- * Scores from `reranker`, or undefined (results keep their order) when it
+ * Scores from `reranker` for the documents `prepare` gives, or undefined
+ * (results keep their order) when preparing them fails, the reranker
  * rejects, answers with the wrong count or non-finite values, or misses the
  * timeout: `coldTimeoutMs` when the call has to start the model, else
- * `timeoutMs`. Every call reports one RerankEvent.
+ * `timeoutMs`. The reranker is told the timeout, so its own work ends with
+ * it (a worker is stopped). Every call reports one RerankEvent.
  */
 export async function scoreOrFallback(
 	rr: { reranker: Reranker; timeoutMs: number; coldTimeoutMs: number; onEvent?: (e: RerankEvent) => void },
 	query: string,
-	docs: string[],
+	prepare: () => Promise<string[]>,
 ): Promise<number[] | undefined> {
 	const t0 = performance.now();
 	const cold = rr.reranker.warm === false;
-	const done = (e: Pick<RerankEvent, "fallback" | "error">): void => rr.onEvent?.({ scored: docs.length, ms: Math.round(performance.now() - t0), cold, ...e });
-	const { promise: timeout, resolve } = Promise.withResolvers<"timeout">();
-	const timer = setTimeout(() => resolve("timeout"), cold ? rr.coldTimeoutMs : rr.timeoutMs);
+	let scored = 0;
+	const done = (e: Pick<RerankEvent, "fallback" | "error">): void => rr.onEvent?.({ scored, ms: Math.round(performance.now() - t0), cold, ...e });
+	let docs: string[];
 	try {
-		const got = await Promise.race([rr.reranker.score(query, docs), timeout]);
+		docs = await prepare();
+	} catch (err) {
+		done({ fallback: "error", error: `documents: ${err instanceof Error ? err.message : String(err)}` });
+		return undefined;
+	}
+	scored = docs.length;
+	const timeoutMs = cold ? rr.coldTimeoutMs : rr.timeoutMs;
+	// The reranker is called first, so its own deadline (same length, set synchronously) fires
+	// before this backstop and has stopped its work by the time the search moves on.
+	const scoring = rr.reranker.score(query, docs, timeoutMs);
+	const { promise: timeout, resolve } = Promise.withResolvers<"timeout">();
+	const timer = setTimeout(() => resolve("timeout"), timeoutMs);
+	try {
+		const got = await Promise.race([scoring, timeout]);
 		if (got === "timeout") {
 			done({ fallback: "timeout" });
 			return undefined;
@@ -56,12 +79,16 @@ export async function scoreOrFallback(
 		done({});
 		return got;
 	} catch (err) {
-		done({ fallback: "error", error: err instanceof Error ? err.message : String(err) });
+		const message = err instanceof Error ? err.message : String(err);
+		done(err instanceof RerankTimeout ? { fallback: "timeout" } : { fallback: "error", error: message });
 		return undefined;
 	} finally {
 		clearTimeout(timer);
 	}
 }
+
+/** A worker call that missed its deadline (the worker was stopped). */
+export class RerankTimeout extends Error {}
 
 // ---------------------------------------------------------------------------
 // ONNX runtime (runs inside the worker process)
@@ -200,13 +227,13 @@ export class OnnxReranker implements Reranker {
 // ---------------------------------------------------------------------------
 
 export interface WorkerRerankerOptions {
-	/** Command line of the worker: reads JSON lines `{id, query, docs}`, writes `{ready:true}` once, then `{id, scores}` / `{id, error}`. */
+	/** Command line of the worker: reads JSON lines `{id, query, docs, deadline?}`, writes `{ready:true}` once, then `{id, scores}` / `{id, error}`. */
 	cmd: string[];
 	model: string;
 	env?: Record<string, string>;
-	/** Longest wait for `{ready:true}` (default 60 s). */
+	/** Longest wait for `{ready:true}` when a call gives no timeout of its own (default 60 s). */
 	startMs?: number;
-	/** No worker is started for this long after one failed to start or crashed (default 10 min). */
+	/** No worker is started for this long after one failed, crashed or missed a deadline (default 10 min). */
 	retryMs?: number;
 	/** Clock for the retry back-off (default Date.now). */
 	now?: () => number;
@@ -217,6 +244,8 @@ interface WorkerProc {
 	ready: Promise<void>;
 	isReady: boolean;
 	pending: Map<number, { resolve(scores: number[]): void; reject(err: Error): void }>;
+	/** Stop using this worker: reject its waiters; `unhealthy` starts the back-off. Idempotent. */
+	fail(err: Error, unhealthy: boolean): void;
 }
 
 const DEFAULT_START_MS = 60_000;
@@ -225,10 +254,14 @@ const DEFAULT_RETRY_MS = 10 * 60_000;
 /**
  * A reranker in a child process, started on the first call. The worker
  * exits by itself after its idle time (its own `--idle-ms`) or when this
- * process goes away (stdin closes); the next call starts a new one. A worker
- * that cannot start or crashes makes calls reject at once for `retryMs`,
- * so a missing dependency costs one failed start per back-off, not one per
- * search.
+ * process goes away (stdin closes); the next call starts a new one.
+ *
+ * No work outlives its caller's deadline: a call given `timeoutMs` that has
+ * no answer by then (worker still loading, or stalled) kills the worker and
+ * rejects every call waiting on it with RerankTimeout. A worker that cannot
+ * be spawned, does not start, crashes or misses a deadline makes calls
+ * reject at once for `retryMs`, so a broken setup costs one failure per
+ * back-off, not one per search.
  */
 export class WorkerReranker implements Reranker {
 	readonly model: string;
@@ -267,25 +300,42 @@ export class WorkerReranker implements Reranker {
 		return p && p.child.exitCode === null && p.child.signalCode === null ? p : undefined;
 	}
 
+	#unhealthy(err: Error): void {
+		this.#failedAt = this.#now();
+		this.#lastError = err.message;
+	}
+
 	#start(): WorkerProc {
-		const child = Bun.spawn(this.#o.cmd, { stdin: "pipe", stdout: "pipe", stderr: "ignore", env: { ...process.env, ...this.#o.env } });
+		let child: Subprocess<"pipe", "pipe", "ignore">;
+		try {
+			child = Bun.spawn(this.#o.cmd, { stdin: "pipe", stdout: "pipe", stderr: "ignore", env: { ...process.env, ...this.#o.env } });
+		} catch (err) {
+			const e = new Error(`reranker worker could not be started: ${err instanceof Error ? err.message : String(err)}`);
+			this.#unhealthy(e);
+			throw e;
+		}
 		child.unref();
 		this.starts++;
 		const { promise: ready, resolve: onReady, reject: onFail } = Promise.withResolvers<void>();
-		const proc: WorkerProc = { child, ready, isReady: false, pending: new Map() };
 		ready.catch(() => {});
-		const fail = (err: Error, crashed: boolean): void => {
-			if (this.#proc === proc) this.#proc = undefined;
-			if (crashed) {
-				this.#failedAt = this.#now();
-				this.#lastError = err.message;
-			}
-			onFail(err);
-			for (const p of proc.pending.values()) p.reject(err);
-			proc.pending.clear();
+		let failed = false;
+		const proc: WorkerProc = {
+			child,
+			ready,
+			isReady: false,
+			pending: new Map(),
+			fail: (err, unhealthy) => {
+				if (failed) return;
+				failed = true;
+				if (this.#proc === proc) this.#proc = undefined;
+				if (unhealthy) this.#unhealthy(err);
+				onFail(err);
+				for (const p of proc.pending.values()) p.reject(err);
+				proc.pending.clear();
+			},
 		};
 		const timer = setTimeout(() => {
-			fail(new Error(`reranker worker not ready after ${this.#o.startMs ?? DEFAULT_START_MS} ms`), true);
+			proc.fail(new Error(`reranker worker not ready after ${this.#o.startMs ?? DEFAULT_START_MS} ms`), true);
 			child.kill();
 		}, this.#o.startMs ?? DEFAULT_START_MS);
 		void (async () => {
@@ -317,35 +367,52 @@ export class WorkerReranker implements Reranker {
 			clearTimeout(timer);
 			const code = await child.exited;
 			// An idle exit (0, after ready, nothing pending) is normal; anything else is a failure.
-			fail(new Error(`reranker worker exited (${code})`), !proc.isReady || code !== 0 || proc.pending.size > 0);
+			proc.fail(new Error(`reranker worker exited (${code})`), !proc.isReady || code !== 0 || proc.pending.size > 0);
 		})();
 		this.#proc = proc;
 		return proc;
 	}
 
-	async score(query: string, docs: string[]): Promise<number[]> {
+	/**
+	 * Scores for `docs`. With `timeoutMs`, a call still unanswered after that
+	 * long (including the worker's start) stops the worker (see the class).
+	 */
+	async score(query: string, docs: string[], timeoutMs?: number): Promise<number[]> {
 		if (docs.length === 0) return [];
 		let proc = this.#live();
 		if (!proc) {
+			const retryMs = this.#o.retryMs ?? DEFAULT_RETRY_MS;
 			const since = this.#now() - this.#failedAt;
-			if (since < (this.#o.retryMs ?? DEFAULT_RETRY_MS)) {
-				throw new Error(`reranker unavailable for ${Math.ceil(((this.#o.retryMs ?? DEFAULT_RETRY_MS) - since) / 1000)} s more: ${this.#lastError}`);
-			}
+			if (since < retryMs) throw new Error(`reranker unavailable for ${Math.ceil((retryMs - since) / 1000)} s more: ${this.#lastError}`);
 			proc = this.#start();
 		}
-		await proc.ready;
-		const id = this.#next++;
-		const { promise, resolve, reject } = Promise.withResolvers<number[]>();
-		proc.pending.set(id, { resolve, reject });
-		proc.child.stdin.write(`${JSON.stringify({ id, query, docs })}\n`);
-		proc.child.stdin.flush();
-		return promise;
+		const p = proc;
+		const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
+		const timer =
+			timeoutMs === undefined
+				? undefined
+				: setTimeout(() => {
+						p.fail(new RerankTimeout(`reranker gave no answer within ${timeoutMs} ms; its worker was stopped`), true);
+						p.child.kill();
+					}, timeoutMs);
+		try {
+			await p.ready;
+			const id = this.#next++;
+			const { promise, resolve, reject } = Promise.withResolvers<number[]>();
+			p.pending.set(id, { resolve, reject });
+			p.child.stdin.write(`${JSON.stringify({ id, query, docs, ...(deadline === undefined ? {} : { deadline }) })}\n`);
+			p.child.stdin.flush();
+			return await promise;
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	async close(): Promise<void> {
 		const p = this.#proc;
 		this.#proc = undefined;
 		if (!p) return;
+		p.fail(new Error("reranker closed"), false);
 		p.child.stdin.end();
 		p.child.kill();
 		await p.child.exited;

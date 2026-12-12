@@ -476,8 +476,11 @@ export interface Reranker {
 	readonly model: string;
 	/** False while a call would first have to start the model (cold); absent = always ready. */
 	readonly warm?: boolean;
-	/** Relevance probabilities in [0, 1], in input order; rejects when the model is unavailable. */
-	score(query: string, docs: string[]): Promise<number[]>;
+	/**
+	 * Relevance probabilities in [0, 1], in input order; rejects when the model is unavailable.
+	 * `timeoutMs`: the caller stops waiting then; the reranker should stop its work too.
+	 */
+	score(query: string, docs: string[], timeoutMs?: number): Promise<number[]>;
 	close(): Promise<void>;
 }
 

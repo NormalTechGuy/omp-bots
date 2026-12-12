@@ -25,7 +25,7 @@ import {
 } from "../core/types";
 import { wikiTarget } from "../library/frontmatter";
 import { scoreOrFallback } from "./rerank";
-import { loadWindowParser, proximityFactor, type TemporalCandidate, temporalEntries, type TimeWindow } from "./temporal";
+import { loadWindowParser, proximityFactor, type TemporalCandidate, temporalEntries, type TimeWindow, wallTime } from "./temporal";
 import { queryTerms, trigramMatch, wordsMatch } from "./tokenize";
 
 /**
@@ -760,8 +760,8 @@ export class BrainIndex {
 		}
 		if (window) {
 			for (const r of results.values()) {
-				const when = r.row.ts === null ? Number.NaN : Date.parse(r.row.ts);
-				r.score *= proximityFactor(Number.isFinite(when) ? when : undefined, window);
+				const off = this.#temporal?.utcOffsetMinutes;
+				r.score *= proximityFactor(r.row.ts === null ? undefined : wallTime(r.row.ts, off), window);
 			}
 		}
 		// One result per message: a copy ranks where its best copy ranks and is shown as the
@@ -786,14 +786,17 @@ export class BrainIndex {
 	/**
 	 * Reranked head: the top `rr.candidates` results (score order) get score
 	 * 1 + p, the reranker's probability; the rest keep their fused score (< 1).
-	 * Unchanged when the reranker fails or times out. A unit whose source is
-	 * gone is scored on its title (the bundle drops it anyway).
+	 * Unchanged when reading the documents fails or the reranker fails or times
+	 * out (each traced as a fallback). A unit whose source is gone is scored on
+	 * its title (the bundle drops it anyway).
 	 */
 	async #rerankHead(query: string, rr: IndexRerank, results: Map<number, Scored>, docsOf: NonNullable<SearchSource["rerankDocs"]>): Promise<void> {
 		const head = [...results.values()].sort(byScoreThenId).slice(0, Math.max(0, Math.floor(rr.candidates)));
 		if (head.length === 0) return;
-		const docs = await docsOf(head.map(r => this.#toUnit(r.row)));
-		const probs = await scoreOrFallback(rr, query, head.map((r, i) => docs[i] ?? r.row.title));
+		const probs = await scoreOrFallback(rr, query, async () => {
+			const docs = await docsOf(head.map(r => this.#toUnit(r.row)));
+			return head.map((r, i) => docs[i] ?? r.row.title);
+		});
 		if (probs) head.forEach((r, i) => (r.score = 1 + (probs[i] as number)));
 	}
 
@@ -801,20 +804,22 @@ export class BrainIndex {
 	 * Units dated inside `window` (eligible ones), ranked by temporalEntries:
 	 * cosine against the query vector at least TEMPORAL_MIN_COS (below the
 	 * vector list's floor, on purpose), pool 60, 10 entry points spread over 8
-	 * time buckets of the window.
+	 * time buckets of the window. Times are compared as local wall time
+	 * (wallTime); the SQL prefilter keeps a day of slack for the zone offset.
 	 */
 	#temporalList(q: SearchQuery, query: Float32Array, window: TimeWindow): number[] {
 		const model = this.#embedder?.model;
 		if (!model) return [];
 		const vectors = this.#vectorCache(model);
+		const off = this.#temporal?.utcOffsetMinutes;
 		const rows = this.#db
 			.query<UnitRow, [string, string]>("SELECT * FROM units WHERE ts IS NOT NULL AND julianday(ts) >= julianday(?) - 1 AND julianday(ts) <= julianday(?) + 1")
 			.all(new Date(window.startMs).toISOString(), new Date(window.endMs).toISOString());
 		const candidates: TemporalCandidate[] = [];
 		for (const row of rows) {
-			const whenMs = Date.parse(row.ts as string);
+			const whenMs = wallTime(row.ts as string, off);
 			const v = vectors.get(row.rowid);
-			if (!v || v.length !== query.length || !Number.isFinite(whenMs) || !eligible(row, q)) continue;
+			if (!v || v.length !== query.length || whenMs === undefined || !eligible(row, q)) continue;
 			let cos = 0;
 			for (let i = 0; i < v.length; i++) cos += (v[i] as number) * (query[i] as number);
 			candidates.push({ key: row.rowid, id: row.id, whenMs, cos });

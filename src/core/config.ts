@@ -10,6 +10,7 @@ import {
 	DEFAULT_OBSERVER,
 	DEFAULT_RERANK,
 	type Identity,
+	type RerankSettings,
 } from "./types";
 
 export function homeDir(env: Record<string, string | undefined> = process.env): string {
@@ -42,20 +43,61 @@ export function appRoot(env: Record<string, string | undefined> = process.env): 
 	return path.join(base, "omp-bots");
 }
 
-/** An agent's brain settings over the defaults; `rerank: true` or an object turns the reranker on. */
+/** Default directory of the reranker model (where install.sh --reranker puts it). */
+export function defaultModelDir(env: Record<string, string | undefined> = process.env): string {
+	return path.join(appRoot(env), "models", "hs-rerank-1");
+}
+
+/**
+ * An agent's brain settings over the defaults (`brain` as checked by
+ * parseConfig): only `temporal: true` turns time-aware search on, and only
+ * `rerank: true` or a settings object turns the reranker on.
+ */
 export function brainSettings(brain: AgentConfig["brain"], env: Record<string, string | undefined> = process.env): BrainSettings {
-	const { rerank, ...rest } = brain ?? {};
-	const on = rerank === true ? {} : rerank || undefined;
+	const { rerank, temporal, ...rest } = brain ?? {};
+	const on = rerank === true ? {} : typeof rerank === "object" && rerank !== null ? rerank : undefined;
 	return {
 		...DEFAULT_BRAIN,
 		...rest,
-		rerank: on
-			? { ...DEFAULT_RERANK, ...on, modelDir: expandHome(on.modelDir ?? path.join(appRoot(env), "models", "hs-rerank-1"), env) }
-			: false,
+		temporal: temporal === true,
+		rerank: on ? { ...DEFAULT_RERANK, ...on, modelDir: expandHome(on.modelDir ?? defaultModelDir(env), env) } : false,
 	};
 }
 
 export class ConfigError extends Error {}
+
+/** Allowed reranker settings: [least, most, whole numbers only]. */
+const RERANK_LIMITS: Record<Exclude<keyof RerankSettings, "modelDir">, [number, number, boolean]> = {
+	candidates: [1, 100, true],
+	timeoutMs: [100, 60_000, true],
+	coldTimeoutMs: [100, 120_000, true],
+	idleMinutes: [0.1, 1_440, false],
+	threads: [1, 64, true],
+	maxTokens: [16, 8_192, true],
+};
+
+/** Check the search options of an agent's `brain` block; throws ConfigError naming the bad value. */
+function checkBrain(brain: unknown, where: string): void {
+	if (brain === undefined) return;
+	if (!brain || typeof brain !== "object" || Array.isArray(brain)) throw new ConfigError(`${where}.brain must be an object`);
+	const b = brain as Record<string, unknown>;
+	if (b.temporal !== undefined && typeof b.temporal !== "boolean") throw new ConfigError(`${where}.brain.temporal must be true or false, not ${JSON.stringify(b.temporal)}`);
+	const r = b.rerank;
+	if (r === undefined || typeof r === "boolean") return;
+	if (!r || typeof r !== "object" || Array.isArray(r)) throw new ConfigError(`${where}.brain.rerank must be true, false or an object of settings, not ${JSON.stringify(r)}`);
+	for (const [k, v] of Object.entries(r)) {
+		if (k === "modelDir") {
+			if (typeof v !== "string" || !v.trim()) throw new ConfigError(`${where}.brain.rerank.modelDir must be a directory path`);
+			continue;
+		}
+		const lim = RERANK_LIMITS[k as keyof typeof RERANK_LIMITS];
+		if (!lim) throw new ConfigError(`${where}.brain.rerank has an unknown setting "${k}" (known: modelDir, ${Object.keys(RERANK_LIMITS).join(", ")})`);
+		const [least, most, whole] = lim;
+		if (typeof v !== "number" || !Number.isFinite(v) || v < least || v > most || (whole && !Number.isInteger(v))) {
+			throw new ConfigError(`${where}.brain.rerank.${k} must be ${whole ? "a whole number" : "a number"} from ${least} to ${most}, not ${JSON.stringify(v)}`);
+		}
+	}
+}
 
 export function parseConfig(text: string, source = "config"): BotsConfig {
 	let raw: unknown;
@@ -76,6 +118,7 @@ export function parseConfig(text: string, source = "config"): BotsConfig {
 			if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(pid)) throw new ConfigError(`${source}: project id "${pid}" is not a safe name`);
 			if (!p || typeof p.path !== "string") throw new ConfigError(`${source}: project "${pid}" of "${id}" needs a path`);
 		}
+		checkBrain(agent.brain, `${source}: agent "${id}"`);
 	}
 	cfg.version = 1;
 	return cfg;
