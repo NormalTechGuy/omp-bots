@@ -102,7 +102,14 @@ export async function chat(req: ChatRequest): Promise<ChatResult> {
 	};
 	if (req.replicate) headers["X-HSR-Nocache"] = String(req.replicate);
 	const t0 = performance.now();
-	const res = await fetch(`${url.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers, body: JSON.stringify(body) });
+	// No client timeout: the shim holds requests through 15-minute rate-limit pauses (Bun's default would cut them at 300 s);
+	// the shim bounds each upstream attempt itself (--upstream-timeout).
+	const res = await fetch(`${url.replace(/\/$/, "")}/chat/completions`, {
+		method: "POST",
+		headers,
+		body: JSON.stringify(body),
+		timeout: false,
+	});
 	const out = (await res.json()) as {
 		choices?: { message?: { content?: string } }[];
 		usage?: ChatResult["usage"];
