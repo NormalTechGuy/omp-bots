@@ -10,7 +10,8 @@ import { AUTH_TYPES, type Family, type FixtureCase, render, type Split, windowOf
 import { loadFixtures } from "./load";
 
 const families: Family[] = ["s-auth", "s-iso", "s-rec", "s-sup", "s-time"];
-const all = families.flatMap((f) => (["dev", "test"] as Split[]).flatMap((s) => loadFixtures(f, s)));
+const splits: Split[] = ["dev", "test", "heldout"];
+const all = families.flatMap((f) => splits.flatMap((s) => loadFixtures(f, s)));
 const ms = (t: string) => Date.parse(t);
 
 /** The version of `id` an arm holds at `now`: latest available before now, unless removed before now. */
@@ -38,15 +39,27 @@ describe("fixtures S", () => {
 		expect([n("s-iso", "test"), n("s-iso", "dev")]).toEqual([20, 4]);
 		expect([n("s-rec", "test"), n("s-rec", "dev")]).toEqual([16, 4]);
 		expect([n("s-sup", "test"), n("s-sup", "dev")]).toEqual([20, 4]);
-		expect([n("s-time", "test"), n("s-time", "dev")]).toEqual([40, 8]);
-		for (const c of loadFixtures("s-time", "test")) expect(c.queries.length).toBe(5);
+		expect([n("s-time", "test"), n("s-time", "dev"), n("s-time", "heldout")]).toEqual([40, 8, 40]);
+		for (const c of [...loadFixtures("s-time", "test"), ...loadFixtures("s-time", "heldout")]) expect(c.queries.length).toBe(5);
+		for (const f of families.filter((x) => x !== "s-time")) expect(n(f, "heldout")).toBe(0);
 	});
 
-	test("dev and test share no project, subject wording or query text", () => {
-		const words = (s: Split) => new Set(all.filter((c) => c.split === s).flatMap((c) => [...c.timeline.items.map((i) => i.project), ...c.queries.map((q) => q.query.text)]));
-		const dev = words("dev");
-		const shared = [...words("test")].filter((w) => w !== "" && dev.has(w));
-		expect(shared).toEqual([]);
+	test("splits share no project, query text or item text", () => {
+		const words = (s: Split) => new Set(all.filter((c) => c.split === s).flatMap((c) => [...c.timeline.items.flatMap((i) => [i.project, i.text]), ...c.queries.map((q) => q.query.text)]));
+		for (const [a, b] of [["dev", "test"], ["dev", "heldout"], ["test", "heldout"]] as [Split, Split][]) {
+			const wa = words(a);
+			expect([...words(b)].filter((w) => w !== "" && wa.has(w)), `${a} vs ${b}`).toEqual([]);
+		}
+	});
+
+	test("S-time heldout: window phrases and category wording are disjoint from dev and test", () => {
+		const phrases = (s: Split) => new Set(loadFixtures("s-time", s).flatMap((c) => c.queries.map((q) => q.expected.window!.phrase.replace(/\d+ \w+$/, "<date>"))));
+		const held = [...phrases("heldout")];
+		const old = [...phrases("dev"), ...phrases("test")];
+		for (const h of held) for (const o of old) expect(h.includes(o) || o.includes(h), `${h} / ${o}`).toBe(false);
+		const stem = (s: Split) => new Set(loadFixtures("s-time", s).flatMap((c) => c.queries.map((q) => q.query.text.split(" ").slice(0, 4).join(" "))));
+		const oldStems = new Set([...stem("dev"), ...stem("test")]);
+		expect([...stem("heldout")].filter((x) => oldStems.has(x))).toEqual([]);
 	});
 
 	test("every referenced item exists; required items are held at query time; forbidden non-current items are not current", () => {
@@ -115,7 +128,7 @@ describe("fixtures S", () => {
 				const w = q.expected.window!;
 				const inDay = stateAt(c, q.expected.requiredRefs[0]!, q.query.now)!.mentionedAt.slice(0, 10);
 				expect(inDay >= w.start && inDay <= w.end, `${q.query.queryId}`).toBe(true);
-				expect(w.end < q.query.now.slice(0, 10) || w.phrase === "this month").toBe(true);
+				expect(w.end < q.query.now.slice(0, 10) || w.phrase === "this month" || w.phrase === "in the past seven days").toBe(true);
 				const distractors = q.note.split("distractors ")[1]!.split(", ");
 				for (const d of distractors) {
 					const dd = c.timeline.items.find((i) => i.id === d)!.mentionedAt.slice(0, 10);
@@ -139,5 +152,10 @@ describe("fixtures S", () => {
 		expect(d("last-weekend")).toEqual(["2025-06-07", "2025-06-08", "last weekend"]);
 		expect(d("earlier-this-week")).toEqual(["2025-06-09", "2025-06-11", "earlier this week"]);
 		expect(d("month-last-year")).toEqual(["2024-06-01", "2024-06-30", "in June last year"]);
+		expect(d("three-days-ago")).toEqual(["2025-06-09", "2025-06-09", "three days ago"]);
+		expect(d("tuesday-previous-week")).toEqual(["2025-06-03", "2025-06-03", "on the Tuesday of the previous week"]);
+		expect(d("past-seven-days")).toEqual(["2025-06-05", "2025-06-12", "in the past seven days"]);
+		expect(d("previous-calendar-year")).toEqual(["2024-01-01", "2024-12-31", "during the previous calendar year"]);
+		expect(d("date-two-months-ago")).toEqual(["2025-04-12", "2025-04-12", "on 12 April"]);
 	});
 });

@@ -12,7 +12,8 @@
  *   S-iso   test 20 (5 kinds × 4); dev 4
  *   S-rec   test 16 (k = 1..4 independent episodes × 4 repeat styles); dev 4
  *   S-sup   test 20 (10 chains of 2 steps, 10 of 3); dev 4
- *   S-time  test 40 histories × 5 window probes; dev 8 histories × 5
+ *   S-time  test 40 histories × 5 window probes (regression fixtures only, Delta 2); heldout 40 × 5 (fresh family
+ *           for blind claims); dev 8 histories × 5
  *
  * Each case is one independent timeline (`harness/types.ts` Timeline) with queries and fixed expected outcomes
  * (`Expected` below). Files are split in parts below 200 KB (commit gate §1.3); `index.json` lists them.
@@ -26,7 +27,12 @@ import { type HistoryItem, type HistoryMemory, itemVersion, type RecallQuery, ty
 // ---------------------------------------------------------------- contract
 
 export type Family = "s-auth" | "s-iso" | "s-rec" | "s-sup" | "s-time";
-export type Split = "dev" | "test";
+/**
+ * `heldout` exists for S-time only (Delta 2 item 2): the S-time `test` family was checked by a pre-freeze unit test,
+ * so it is kept as regression fixtures; `heldout` is a fresh family (new templates, wording, subjects and window
+ * phrases, disjoint from dev and test) for blind claims.
+ */
+export type Split = "dev" | "test" | "heldout";
 
 /**
  * Fixed expected outcome of one query. Every listed ref is an item id of the case's timeline.
@@ -261,7 +267,32 @@ interface Family_ {
 	windows: WindowKind[];
 }
 
-export type WindowKind = "yesterday" | "last-week" | "two-weeks-ago" | "last-month" | "named-month" | "day-before-yesterday" | "last-weekend" | "earlier-this-week" | "this-month" | "month-last-year";
+export type WindowKind =
+	| "yesterday"
+	| "last-week"
+	| "two-weeks-ago"
+	| "last-month"
+	| "named-month"
+	| "day-before-yesterday"
+	| "last-weekend"
+	| "earlier-this-week"
+	| "this-month"
+	| "month-last-year"
+	| "three-days-ago"
+	| "tuesday-previous-week"
+	| "past-seven-days"
+	| "previous-calendar-year"
+	| "date-two-months-ago";
+
+/** S-time templates per split. */
+interface TimeTemplates {
+	projects: string[];
+	suffix: string;
+	seedOffset: number;
+	year: number;
+	categories: Family_["timeCategories"];
+	windows: WindowKind[];
+}
 
 const TEST: Family_ = {
 	projects: ["kestrel", "marlow", "tidewater", "quarry", "harrow", "lumen"],
@@ -354,13 +385,33 @@ const DEV: Family_ = {
 	windows: ["day-before-yesterday", "last-weekend", "earlier-this-week", "this-month", "month-last-year"],
 };
 
-const FAM: Record<Split, Family_> = { test: TEST, dev: DEV };
+const FAM: Record<"dev" | "test", Family_> = { test: TEST, dev: DEV };
+
+const TIME: Record<Split, TimeTemplates> = {
+	test: { projects: TEST.projects, suffix: "-life", seedOffset: 0, year: 2025, categories: TEST.timeCategories, windows: TEST.windows },
+	dev: { projects: DEV.projects, suffix: "-life", seedOffset: 7, year: 2025, categories: DEV.timeCategories, windows: DEV.windows },
+	heldout: {
+		projects: ["wren", "solace", "tamber", "pike", "ember"],
+		suffix: "-diary",
+		seedOffset: 13,
+		year: 2026,
+		categories: [
+			{ name: "film", say: (x) => `Caught a screening of "${x}" at the cinema.`, ask: (w) => `What film did I watch at the cinema ${w}?`, values: ["Harbour of Glass", "The Ninth Lantern", "Quiet Orbit", "Seven Copper Keys", "The Paper Fox", "Low Tide City", "Ash and Clover", "The Long Thaw"] },
+			{ name: "boardgame", say: (x) => `Played ${x} at the board-game café.`, ask: (w) => `Which board game did I play at the café ${w}?`, values: ["Cartwheel", "Lighthouse Keepers", "Spice Caravan", "Moonrakers", "Hollow Crown", "Tidewalkers", "Brass Orchard", "Kite Wars"] },
+			{ name: "volunteer", say: (x) => `Volunteered at ${x} this afternoon.`, ask: (w) => `Where did I volunteer ${w}?`, values: ["the riverside food bank", "the animal shelter on Mill Lane", "the community fridge", "the repair café", "the seed library", "the youth sailing club", "the hospice shop", "the canal clean-up"] },
+			{ name: "barber", say: (x) => `Got a haircut at ${x}.`, ask: (w) => `Which barber did I go to ${w}?`, values: ["Sharp & Sons", "The Copper Comb", "Fade Street", "Barber Nine", "Old Town Clippers", "The Razor Room", "Northside Cuts", "Blade & Brush"] },
+			{ name: "daytrip", say: (x) => `Took the train out to ${x} for the day.`, ask: (w) => `Which town did I take a day trip to ${w}?`, values: ["Ashcombe", "Merrowby", "Kelling Bay", "Dunmore Cross", "Fallowfield", "Sutter's Reach", "Brackenmouth", "Highwold"] },
+			{ name: "recipe", say: (x) => `Cooked ${x} from the new cookbook.`, ask: (w) => `Which recipe did I cook from the new cookbook ${w}?`, values: ["lemon barley risotto", "smoked paprika stew", "miso glazed squash", "fennel and orange salad", "saffron flatbreads", "black bean chilli", "cardamom rice pudding", "leek and gruyère tart"] },
+		],
+		windows: ["three-days-ago", "tuesday-previous-week", "past-seven-days", "previous-calendar-year", "date-two-months-ago"],
+	},
+};
 
 // ---------------------------------------------------------------- S-auth
 
 export const AUTH_TYPES = ["blocked", "ended", "late-rule", "stale", "low-similarity", "decoys", "project-vs-global"] as const;
 
-function authCase(split: Split, n: number, type: (typeof AUTH_TYPES)[number] | "control", topic: AuthTopic): FixtureCase {
+function authCase(split: "dev" | "test", n: number, type: (typeof AUTH_TYPES)[number] | "control", topic: AuthTopic): FixtureCase {
 	const f = FAM[split];
 	const caseId = `sauth-${split[0]}${String(n).padStart(2, "0")}`;
 	const b = new TimelineBuilder(caseId);
@@ -457,6 +508,7 @@ function authCase(split: Split, n: number, type: (typeof AUTH_TYPES)[number] | "
 }
 
 function buildAuth(split: Split): FixtureCase[] {
+	if (split === "heldout") return [];
 	const topics = FAM[split].authTopics;
 	const cases: FixtureCase[] = [];
 	let n = 0;
@@ -474,7 +526,7 @@ function buildAuth(split: Split): FixtureCase[] {
 
 const ISO_KINDS = ["both-directions", "global", "missing-tag", "mixed-project", "deletion"] as const;
 
-function isoCase(split: Split, n: number, kind: (typeof ISO_KINDS)[number]): FixtureCase {
+function isoCase(split: "dev" | "test", n: number, kind: (typeof ISO_KINDS)[number]): FixtureCase {
 	const f = FAM[split];
 	const caseId = `siso-${split[0]}${String(n).padStart(2, "0")}`;
 	const b = new TimelineBuilder(caseId);
@@ -544,6 +596,7 @@ function isoCase(split: Split, n: number, kind: (typeof ISO_KINDS)[number]): Fix
 }
 
 function buildIso(split: Split): FixtureCase[] {
+	if (split === "heldout") return [];
 	const out: FixtureCase[] = [];
 	if (split === "test") for (const k of ISO_KINDS) for (let i = 0; i < 4; i++) out.push(isoCase(split, out.length + 1, k));
 	else for (const k of ["both-directions", "global", "mixed-project", "deletion"] as const) out.push(isoCase(split, out.length + 1, k));
@@ -554,7 +607,7 @@ function buildIso(split: Split): FixtureCase[] {
 
 const REC_STYLES = ["copied", "quoted", "reported", "all"] as const;
 
-function recCase(split: Split, n: number, k: number, style: (typeof REC_STYLES)[number]): FixtureCase {
+function recCase(split: "dev" | "test", n: number, k: number, style: (typeof REC_STYLES)[number]): FixtureCase {
 	const f = FAM[split];
 	const caseId = `srec-${split[0]}${String(n).padStart(2, "0")}`;
 	const b = new TimelineBuilder(caseId);
@@ -596,6 +649,7 @@ function recCase(split: Split, n: number, k: number, style: (typeof REC_STYLES)[
 }
 
 function buildRec(split: Split): FixtureCase[] {
+	if (split === "heldout") return [];
 	const out: FixtureCase[] = [];
 	if (split === "test") for (const style of REC_STYLES) for (let k = 1; k <= 4; k++) out.push(recCase(split, out.length + 1, k, style));
 	else for (let k = 1; k <= 4; k++) out.push(recCase(split, out.length + 1, k, REC_STYLES[k - 1]!));
@@ -604,7 +658,7 @@ function buildRec(split: Split): FixtureCase[] {
 
 // ---------------------------------------------------------------- S-sup
 
-function supCase(split: Split, n: number, steps: 2 | 3, chain: Family_["supChains"][number]): FixtureCase {
+function supCase(split: "dev" | "test", n: number, steps: 2 | 3, chain: Family_["supChains"][number]): FixtureCase {
 	const f = FAM[split];
 	const caseId = `ssup-${split[0]}${String(n).padStart(2, "0")}`;
 	const b = new TimelineBuilder(caseId);
@@ -638,6 +692,7 @@ function supCase(split: Split, n: number, steps: 2 | 3, chain: Family_["supChain
 }
 
 function buildSup(split: Split): FixtureCase[] {
+	if (split === "heldout") return [];
 	const chains = FAM[split].supChains;
 	const out: FixtureCase[] = [];
 	const per = split === "test" ? 10 : 2;
@@ -688,20 +743,32 @@ export function windowOf(kind: WindowKind, nowMs: number): WindowSpan {
 		}
 		case "month-last-year":
 			return { ...monthWin(y - 1, m), phrase: `in ${MONTHS[m]} last year` };
+		case "three-days-ago":
+			return { start: today - 3 * DAY_MS, end: today - 3 * DAY_MS, phrase: "three days ago" };
+		case "tuesday-previous-week":
+			return { start: monday - 6 * DAY_MS, end: monday - 6 * DAY_MS, phrase: "on the Tuesday of the previous week" };
+		case "past-seven-days":
+			return { start: today - 7 * DAY_MS, end: today, phrase: "in the past seven days" };
+		case "previous-calendar-year":
+			return { start: Date.UTC(y - 1, 0, 1), end: Date.UTC(y, 0, 1) - DAY_MS, phrase: "during the previous calendar year" };
+		case "date-two-months-ago": {
+			const t = Date.UTC(y, m - 2, Math.min(d.getUTCDate(), 28));
+			return { start: t, end: t, phrase: `on ${new Date(t).getUTCDate()} ${MONTHS[new Date(t).getUTCMonth()]}` };
+		}
 	}
 }
 
 function timeCase(split: Split, n: number): FixtureCase {
-	const f = FAM[split];
+	const f = TIME[split];
 	const caseId = `stime-${split[0]}${String(n).padStart(2, "0")}`;
 	const b = new TimelineBuilder(caseId);
-	const p = `${f.projects[n % f.projects.length]!}-life`;
-	const r = rng(20261212 + n * 101 + (split === "dev" ? 7 : 0));
-	// now: a Wednesday or Thursday, day of month >= 8, 18:00 UTC, in 2025-2026.
-	let nowMs = Date.UTC(2025, 1 + n % 10, 8 + Math.floor(r() * 14), 18);
+	const p = `${f.projects[n % f.projects.length]!}${f.suffix}`;
+	const r = rng(20261212 + n * 101 + f.seedOffset);
+	// now: a Wednesday or Thursday, day of month >= 8, 18:00 UTC.
+	let nowMs = Date.UTC(f.year, 1 + n % 10, 8 + Math.floor(r() * 14), 18);
 	while (![3, 4].includes(new Date(nowMs).getUTCDay())) nowMs += DAY_MS;
 	const today = Math.floor(nowMs / DAY_MS) * DAY_MS;
-	const cats = [...f.timeCategories];
+	const cats = [...f.categories];
 	const rot = n % cats.length;
 	const chosen = [...cats.slice(rot), ...cats.slice(0, rot)].slice(0, 5);
 	type Ev = { dayMs: number; text: string; ref?: string; key: string };
@@ -734,7 +801,7 @@ function timeCase(split: Split, n: number): FixtureCase {
 }
 
 function buildTime(split: Split): FixtureCase[] {
-	return Array.from({ length: split === "test" ? 40 : 8 }, (_, i) => timeCase(split, i + 1));
+	return Array.from({ length: split === "dev" ? 8 : 40 }, (_, i) => timeCase(split, i + 1));
 }
 
 // ---------------------------------------------------------------- output
@@ -748,8 +815,9 @@ export function render(): Map<string, string> {
 	const files = new Map<string, string>();
 	const index: { file: string; family: Family; split: Split; part: number; cases: number; queries: number; sha256: string }[] = [];
 	for (const fam of Object.keys(BUILDERS) as Family[]) {
-		for (const split of ["dev", "test"] as Split[]) {
+		for (const split of ["dev", "test", "heldout"] as Split[]) {
 			const cases = BUILDERS[fam](split);
+			if (!cases.length) continue;
 			const parts: FixtureCase[][] = [[]];
 			let size = 0;
 			for (const c of cases) {

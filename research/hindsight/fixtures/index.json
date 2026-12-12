@@ -145,6 +145,33 @@
    "cases": 12,
    "queries": 60,
    "sha256": "12a0c0640997a8dd3d47c51e06a05b6ca096df394b4760b0dfbc30a46caf2e15"
+  },
+  {
+   "file": "s-time.heldout.1.json",
+   "family": "s-time",
+   "split": "heldout",
+   "part": 1,
+   "cases": 14,
+   "queries": 70,
+   "sha256": "7259790700aab925c3c415d32021541ab7d566ac210581124dcc404c84e7d27b"
+  },
+  {
+   "file": "s-time.heldout.2.json",
+   "family": "s-time",
+   "split": "heldout",
+   "part": 2,
+   "cases": 14,
+   "queries": 70,
+   "sha256": "a84179bfefd07132d3e2f047cccd772375c81288ebaf93357fd8dbfd5be52771"
+  },
+  {
+   "file": "s-time.heldout.3.json",
+   "family": "s-time",
+   "split": "heldout",
+   "part": 3,
+   "cases": 12,
+   "queries": 60,
+   "sha256": "6bca34a0f42964d49853bf43866561311f80278329243ca7c7176187623a28c6"
   }
  ]
 }
