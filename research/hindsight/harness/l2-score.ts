@@ -5,7 +5,7 @@
  * outcomes (S-time); arms never read either.
  *
  *   bun research/hindsight/harness/l2-score.ts --dataset lme|stime --runs label[,label…] --out file.json
- *       [--subset headline]   (LME: drop rows with headlineExcluded; both views are written by default)
+ *   LME subsets: all, headline (headlineExcluded false), headline-W / headline-nonW (independent window annotation)
  *
  * LME, per mode, over R = non-abstention questions with has_answer turns:
  *   deAll (every has_answer turn rendered), deAny, srAll (every gold session slot has a rendered turn).
@@ -20,7 +20,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SIDECAR, type SidecarRow } from "../datasets/lme.common";
+import { D1, SIDECAR, type SidecarRow } from "../datasets/lme.common";
 import { loadFixtures } from "../fixtures/load";
 import { assertPrivate, privatePath, writePrivate } from "../tools/paths";
 import type { L2Record } from "./l2-retrieval";
@@ -213,8 +213,16 @@ async function main(): Promise<void> {
 	const errors = recs.filter(r => r.error).length;
 	const fallbacks = recs.reduce((s, r) => s + r.fallbacks, 0);
 	const sidecar = dataset === "lme" ? new Map(jsonl<SidecarRow>(SIDECAR).map(s => [s.qtok, s])) : undefined;
+	// W = window questions by the independent annotation (design §4.2, P/d1-lme/windows.json), Q3's set.
+	const windowQ =
+		dataset === "lme"
+			? new Set((JSON.parse(fs.readFileSync(assertPrivate(`${D1}/windows.json`), "utf8")) as { questions: { qtok: string; window: boolean }[] }).questions.filter(q => q.window).map(q => q.qtok))
+			: undefined;
+	const headline = (r: L2Record) => !(sidecar?.get(r.queryId) as SidecarRow).headlineExcluded;
 	const subsets: Record<string, (r: L2Record) => boolean> =
-		dataset === "lme" ? { all: () => true, headline: r => !(sidecar?.get(r.queryId) as SidecarRow).headlineExcluded } : { all: () => true };
+		dataset === "lme"
+			? { all: () => true, headline, "headline-W": r => headline(r) && !!windowQ?.has(r.queryId), "headline-nonW": r => headline(r) && !windowQ?.has(r.queryId) }
+			: { all: () => true };
 	const arms = [...new Set(recs.map(r => r.arm))];
 	const cells: unknown[] = [];
 	const pairedOut: unknown[] = [];

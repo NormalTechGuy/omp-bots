@@ -12,7 +12,7 @@
  * authority setup, renderer, overfetch), exactly as for a single-arm run.
  *
  *   bun research/hindsight/harness/l2-retrieval.ts --dataset lme|stime --split dev|test|heldout
- *       --arms <arms.json> --label L [--shard i/n] [--questions K] [--latency]
+ *       --arms <arms.json> --label L [--shard i/n] [--questions K] [--latency] [--only tl,tl…]
  *     → P/batchL/L2/runs/<label>/shard-<i>.jsonl (one record per query × arm × mode) + manifest-<i>.json
  *
  * arms.json: [{ id, rerank?: { model: "hs"|"minilm", candidates, datePrefix, auto?: { mode, threshold } },
@@ -226,7 +226,8 @@ async function main(): Promise<void> {
 	const base = rssMb();
 
 	const all = dataset === "lme" ? lmeTimelines(split, limit) : stimeTimelines(split, limit);
-	const timelines = all.filter((_, i) => i % shards === shard);
+	const only = process.argv.includes("--only") ? new Set(arg("only").split(",")) : undefined;
+	const timelines = all.filter((t, i) => i % shards === shard && (!only || only.has(t.tl)));
 	let perms: Record<string, Record<string, string>> | undefined;
 	if (dataset === "lme" && arms.some(a => a.c7)) perms = (JSON.parse(fs.readFileSync(privatePath("batch2", "2b", "c7", "permutation.json"), "utf8")) as { seed: string; permutation: Permutation }).permutation;
 
@@ -237,7 +238,23 @@ async function main(): Promise<void> {
 			? undefined
 			: new DiskCache(new OmpWorkerEmbedder({ model: "fast-bge-base-en-v1.5", ompBin: "omp", initTimeoutMs: 120_000, embedTimeoutMs: 120_000 }), privatePath("cache", "embed", "bge-base-omp-worker.sqlite"));
 	const cache = (lmeCache ?? diskCache) as Embedder;
-	const emb: Embedder = { model: cache.model, embed: (t, r) => cache.embed(t, r), close: async () => {} };
+	// The disk caches answer within the same macrotask. BrainIndex's embedding drain can then finish
+	// its loop while a replay ingest enqueues the next block, before its `finally` clears `#draining`:
+	// those jobs stay queued with no drain and the replay's settle fails closed (seen on 2 of 440
+	// test haystacks; production's worker embedder answers asynchronously and a later upsert
+	// restarts the drain). One macrotask per call keeps the drain behind the ingest burst; vectors
+	// and the final index are unchanged. Null answers (misses) are recorded in the manifest.
+	const embedFailures: string[] = [];
+	const emb: Embedder = {
+		model: cache.model,
+		async embed(t, r) {
+			await Bun.sleep(0);
+			const v = await cache.embed(t, r);
+			if (!v) embedFailures.push(`${new Date().toISOString()} null for ${t.length} ${r} text(s)`);
+			return v;
+		},
+		close: async () => {},
+	};
 
 	const rerankers = new Map<string, { onnx: OnnxReranker; memo: MemoReranker }>();
 	for (const m of new Set(arms.flatMap(a => (a.rerank ? [a.rerank.model] : [])))) {
@@ -365,6 +382,7 @@ async function main(): Promise<void> {
 		rerankMemo: !latency,
 		embedder: emb.model,
 		embedCache: lmeCache ? lmeCache.stats : { hits: diskCache?.hits, misses: diskCache?.misses },
+		embedFailures,
 		code: codeState(),
 		command: process.argv.slice(1).join(" "),
 		pid: process.pid,
