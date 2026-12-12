@@ -27,7 +27,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { appendPrivate, assertPrivate, ensurePrivateDir } from "../tools/paths";
+import { appendPrivate, assertPrivate, ensurePrivateDir, privateRoot } from "../tools/paths";
 import { loadDenyList, redact } from "../tools/redact";
 import { entityKeys } from "../../../src/brain/graph";
 import { chat, type NamespaceParts } from "./llm";
@@ -265,10 +265,15 @@ export function judgeText(t: JudgeText, deny = loadDenyList()): JudgeText {
  * The model judge (gpt-6-luna, effort low, §0 roles: extraction +
  * consolidation family) through the shim; purpose `authority-conflict`.
  * Every text is redacted (`judgeText`) before it leaves; `data: "private"`
- * is refused until the owner consents to private model calls (Delta 2 item 5).
+ * needs the owner's consent on file (`P/privacy/owner-consent.json`,
+ * Delta 2 item 5, Delta 3) and sends the shim's redaction flag.
  */
 export function llmJudge(o: { run: string; dataId: string; slice?: string; data: "fictional" | "public" | "private" }): ContradictionJudge {
-	if (o.data === "private") throw new Error("conflict judge: private data may not reach a model before the owner consents (Delta 2 item 5)");
+	if (o.data === "private") {
+		const consent = path.join(privateRoot(), "privacy", "owner-consent.json");
+		const ok = fs.existsSync(consent) && (JSON.parse(fs.readFileSync(assertPrivate(consent), "utf8")) as { private_egress?: unknown }).private_egress === true;
+		if (!ok) throw new Error("conflict judge: private data may not reach a model before the owner consents (Delta 2 item 5)");
+	}
 	const deny = loadDenyList();
 	const namespace: NamespaceParts = {
 		dataId: o.dataId,
@@ -289,6 +294,7 @@ export function llmJudge(o: { run: string; dataId: string; slice?: string; data:
 			maxTokens: 600,
 			messages: [{ role: "user", content: guardPrompt(judgeText(owner, deny), judgeText(inferred, deny)) }],
 			purpose: "authority-conflict",
+			private: o.data === "private",
 			run: o.run,
 			namespace,
 		});

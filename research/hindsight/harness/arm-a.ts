@@ -91,7 +91,7 @@ export function describeExperiments(ex: BrainExperiments): Record<string, unknow
 type Cap = "tool" | "custom" | "none";
 
 /** Cap class: D2 items carry `cap`; otherwise tool output is `tool`. */
-function capOf(item: HistoryItem): Cap {
+export function capOf(item: HistoryItem): Cap {
 	const c = (item as HistoryItem & { cap?: Cap }).cap;
 	return c ?? (item.kind === "tool" ? "tool" : "none");
 }

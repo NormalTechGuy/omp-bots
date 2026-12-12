@@ -367,14 +367,27 @@ describe("resolver units", () => {
 		expect(w).toEqual([]);
 	});
 
-	test("model judge: texts redacted and cut before they leave; private data refused", () => {
+	test("model judge: texts redacted and cut before they leave; private data only with the owner's consent on file", () => {
 		const deny = parseDenyList("host:secret-forge.internal\nQuillfeather\n");
 		const j = judgeText({ title: "Deploy for Quillfeather", text: `push to https://secret-forge.internal/x with TOKEN=abcd1234efgh and ${"x".repeat(5000)}` }, deny);
 		expect(j.text).not.toContain("secret-forge.internal");
 		expect(j.title).toBe("Deploy for [name]");
 		expect(j.text).not.toContain("abcd1234efgh");
 		expect(j.text.length).toBeLessThanOrEqual(JUDGE_TEXT_CHARS);
-		expect(() => llmJudge({ run: "t", dataId: "d", data: "private" })).toThrow(/owner consents/);
+		// A private root without the consent file refuses; the same root with it accepts.
+		const denyFile = privatePath("privacy", "deny.txt");
+		const root = ensurePrivateDir(path.join(ROOT, "consent-root"));
+		const saved = process.env.HSR_PRIVATE_ROOT;
+		process.env.HSR_PRIVATE_ROOT = root;
+		try {
+			fs.copyFileSync(denyFile, path.join(ensurePrivateDir(path.join(root, "privacy")), "deny.txt"));
+			expect(() => llmJudge({ run: "t", dataId: "d", data: "private" })).toThrow(/owner consents/);
+			fs.writeFileSync(path.join(root, "privacy", "owner-consent.json"), JSON.stringify({ private_egress: true }), { mode: 0o600 });
+			expect(() => llmJudge({ run: "t", dataId: "d", data: "private" })).not.toThrow();
+		} finally {
+			if (saved === undefined) delete process.env.HSR_PRIVATE_ROOT;
+			else process.env.HSR_PRIVATE_ROOT = saved;
+		}
 	});
 
 	test("complete-history mode: sources are read at historyAsOf, not at the question date", async () => {

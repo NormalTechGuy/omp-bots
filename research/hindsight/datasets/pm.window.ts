@@ -10,7 +10,7 @@
  *   original availability, so the replay delivers it first), as in
  *   `pm.clusters.ts --window`. Library/doc versions and removals inside
  *   [T0, T1) follow at their own times.
- * - D3 worker transcripts are not in W (deviation D-005): production indexes
+ * - D3 worker transcripts are not in W (deviation D-006): production indexes
  *   the PM profile's sessions only (worker transcripts run in checkouts
  *   production does not map), and their capped size (≈ 26M characters after
  *   the test split) is far beyond the lean budget. Worker results reach the
