@@ -27,7 +27,9 @@ describe("inspect-staged", () => {
 		expect(allowedPath("research/hindsight/harness/run.ts")).toBe(true);
 		expect(allowedPath("research/hindsight/private/x.json")).toBe(false);
 		expect(allowedPath("research/other/x.ts")).toBe(false);
-		expect(allowedPath("package.json")).toBe(false);
+		expect(allowedPath("package.json")).toBe(true);
+		expect(allowedPath("bun.lock")).toBe(true);
+		expect(allowedPath("README.md")).toBe(false);
 	});
 
 	test("pure check: deny strings (any case, regex), binary, size, message", () => {

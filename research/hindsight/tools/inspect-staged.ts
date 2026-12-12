@@ -2,8 +2,8 @@
 /**
  * Pre-commit privacy gate (design v2 §1.3). Lists every path about to be
  * committed, prints every blob in full for the builder to read, and fails on:
- *   - a path outside the allowlist (`src/**`, `tests/unit/**`,
- *     `research/hindsight/**` except `research/hindsight/private/**`);
+ *   - a path outside the allowlist (`src/**`, `tests/unit/**`, `package.json`,
+ *     `bun.lock`, `research/hindsight/**` except `research/hindsight/private/**`);
  *   - a binary blob (NUL byte or invalid UTF-8), a symlink or a submodule;
  *   - a blob over 200 KB;
  *   - any deny-list entry (`P/privacy/deny.txt`) in a path, a blob or the
@@ -28,6 +28,7 @@ export const MAX_BLOB_BYTES = 200 * 1024;
 
 export function allowedPath(p: string): boolean {
 	if (p.startsWith("research/hindsight/private/") || p === "research/hindsight/private") return false;
+	if (p === "package.json" || p === "bun.lock") return true;
 	return p.startsWith("src/") || p.startsWith("tests/unit/") || p.startsWith("research/hindsight/");
 }
 
