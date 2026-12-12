@@ -245,7 +245,7 @@ describe("BrainIndex with temporal experiments", () => {
 	});
 });
 
-// ---- arm B.temp (ProductionArm timeFromMention) and the C7 shuffle --------------------------------
+// ---- arm B.temp (session units carry their mention time) and the C7 shuffle --------------------------------
 
 function lmeItem(slot: number, turn: number, date: string, text: string): HistoryItem {
 	const id = `qq/s${String(slot).padStart(3, "0")}/t${String(turn).padStart(3, "0")}`;
@@ -253,7 +253,7 @@ function lmeItem(slot: number, turn: number, date: string, text: string): Histor
 	return { ...base, version: itemVersion(base) };
 }
 
-describe("arm B.temp: mention time indexed, rendering unchanged", () => {
+describe("arm B.temp: session units carry their mention time in every arm", () => {
 	const ROOT = ensurePrivateDir(privatePath("tmp", `2b-tests-${crypto.randomUUID().slice(0, 8)}`));
 	afterAll(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 	const query = "Which bakery did I visit last week?";
@@ -261,23 +261,21 @@ describe("arm B.temp: mention time indexed, rendering unchanged", () => {
 	const table: Record<string, [number, number]> = { [query]: [1, 0], [items[0]!.text]: cosVec(0.9), [items[1]!.text]: cosVec(0.2) };
 	const q: RecallQuery = { queryId: "q", text: query, project: "lme-qq", now: "2025-06-11T18:00:00.000Z", mode: "manual", budgetBytes: 12000, limit: 12 };
 
-	test("A indexes LME turns without ts; B.temp indexes the mention time, finds the in-window turn, and renders no date", async () => {
+	test("A and B.temp index LME turns with their mention time and render it; only B.temp finds the in-window turn", async () => {
 		const mk = (id: string, extra: Partial<ConstructorParameters<typeof ProductionArm>[0]>) =>
 			new ProductionArm({ id, dir: path.join(ROOT, id), embedder: new TableEmbedder(table), caps: { tool: 2000, custom: 6000 }, overfetch: true, ...extra });
 		const a = mk("A", {});
-		const b = mk("B.temp", { experiments: { temporal: { arm: true, minCos: 0.1 } }, timeFromMention: true });
+		const b = mk("B.temp", { experiments: { temporal: { arm: true, minCos: 0.1 } } });
 		for (const arm of [a, b]) {
 			await arm.ingest(items);
 			expect((await arm.settle()).ok).toBe(true);
 		}
-		expect(a.index.unit(items[1]!.id)?.ts).toBeUndefined();
-		expect(b.index.unit(items[1]!.id)?.ts).toBe(items[1]!.mentionedAt);
+		for (const arm of [a, b]) expect(arm.index.unit(items[1]!.id)?.ts).toBe(items[1]!.mentionedAt);
 		const ca = await a.candidates(q, 0);
 		const cb = await b.candidates(q, 0);
 		expect(ca.map(c => c.ref)).not.toContain(items[1]!.id);
 		expect(cb.map(c => c.ref)).toContain(items[1]!.id);
-		expect(cb.every(c => c.when === undefined)).toBe(true);
-		expect(b.config.timeFromMention).toBe(true);
+		for (const c of [...ca, ...cb]) expect(c.when).toBe(items.find(i => i.id === c.ref)?.mentionedAt);
 		await a.close();
 		await b.close();
 	});

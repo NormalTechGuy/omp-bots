@@ -61,7 +61,7 @@ async function main(): Promise<void> {
 	const parser: { queryId: string; expected: [string, string]; parsed: [string, string] | null }[] = [];
 	const arms = [
 		{ id: "A", make: (dir: string) => new ProductionArm({ id: "A", dir, embedder: emb, caps: CAPS, overfetch: true }) },
-		{ id: "B.temp", make: (dir: string) => new ProductionArm({ id: "B.temp", dir, embedder: emb, caps: CAPS, overfetch: true, experiments: { temporal }, timeFromMention: true }) },
+		{ id: "B.temp", make: (dir: string) => new ProductionArm({ id: "B.temp", dir, embedder: emb, caps: CAPS, overfetch: true, experiments: { temporal } }) },
 	];
 	for (const c of cases) {
 		for (const fq of c.queries) {

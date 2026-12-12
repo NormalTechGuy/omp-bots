@@ -54,7 +54,7 @@ for (const q of picked) {
 		.map(l => JSON.parse(l) as D1Item);
 	const shared = { model: emb.model, embed: emb.embed.bind(emb), close: async () => {} };
 	const a = new ProductionArm({ id: "A", dir: path.join(root, q.queryId, "A"), embedder: shared, caps: { tool: 2000, custom: 6000 }, overfetch: true });
-	const b = new ProductionArm({ id: "B.temp", dir: path.join(root, q.queryId, "B"), embedder: shared, caps: { tool: 2000, custom: 6000 }, overfetch: true, experiments: { temporal: TEMPORAL }, timeFromMention: true });
+	const b = new ProductionArm({ id: "B.temp", dir: path.join(root, q.queryId, "B"), embedder: shared, caps: { tool: 2000, custom: 6000 }, overfetch: true, experiments: { temporal: TEMPORAL } });
 	const rq: RecallQuery = { queryId: q.queryId, text: q.text, project: q.project, now: q.now, mode: "manual", budgetBytes: 12_000, limit: 12 };
 	const time = async (arm: ProductionArm) => {
 		await arm.ingest(items);

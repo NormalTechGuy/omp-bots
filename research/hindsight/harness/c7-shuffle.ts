@@ -11,8 +11,9 @@
  *     → <out>/permutation.json: per LME history (question token), block id → shuffled block time,
  *       with counts; runners apply it in memory with `applyShuffle` (haystacks are not copied).
  *
- * Arm `B.temp` reads time from `mentionedAt` (ProductionArm `timeFromMention`), so applying the
- * shuffle to the items before ingest is the whole control; `availableAt` is never touched.
+ * Session units take their time from `mentionedAt` (ProductionArm `draftOf`), so applying the
+ * shuffle to the items before ingest is the whole control; `availableAt` is never touched. The
+ * shuffled dates are also what the shuffled run renders in its labels.
  */
 
 import { createHash } from "node:crypto";

@@ -1,27 +1,31 @@
 /**
  * C12 flags-off check (design v2 §6): the research branch without experiments
- * behaves as omp-bots 6216bae.
+ * behaves as omp-bots 6216bae. Judged by behaviour (batch-2 experiment code
+ * changes src/ behind BrainExperiments flags, so a source diff alone cannot
+ * show identity):
  *
- *   1. Source: every change under `src/` and `tests/` since 6216bae is listed;
- *      a change counts as behaviour-neutral only when the removed and added
- *      lines differ by an added `export ` keyword (1a exported `label` and
- *      `fitBudget` for the renderer). Anything else fails.
- *   2. Unit tests: `bun test tests/unit` in this checkout and in a checkout of
- *      6216bae (`ovnfs new --rev 6216bae`, path given as argument); the
- *      per-test outcomes must be identical.
- *   3. C11: package 1d's C11 result on this branch (production ContextService
- *      on the frozen D2 files vs the harness index, `P/d2-pm/c11/c11-c13.json`)
- *      must show no differing bundle.
- *   4. The arm path (beyond C12's letter): arm `A.prod` (ProductionArm, no
- *      caps, no resolver, unlabelled renderer, replayed by the runner block by
- *      block) against C11's harness index at C11's six as-of times, every D2
- *      auto query in auto and manual mode with C11's exclusions. A bundle
- *      either is byte-identical or, when it holds the same items with the same
- *      multiset of fused scores in another order, counts as a history-order
- *      swap: keyword-ranked units whose bm25 values differ by the drift that
- *      index history causes (the replay indexes incrementally, as production
- *      does live; C11 builds each as-of in one pass). Local only: cached
- *      bge-base vectors, no model call.
+ *   1. Source: the `src/` and `tests/` diff since 6216bae is listed as
+ *      information only (files, added/removed lines).
+ *   2. Unit tests: `bun test tests/unit` here and in a checkout of 6216bae
+ *      (`ovnfs new --rev 6216bae`, path given as argument): every base test
+ *      must have the same outcome here; tests that exist only on the research
+ *      branch are listed and must not fail (skips allowed).
+ *   3. Search path with no BrainExperiments: arm `A.prod` replays the frozen
+ *      D2 timeline twice in step, once on this checkout's BrainIndex and once
+ *      on 6216bae's (imported from the base checkout), and at C11's six as-of
+ *      times answers every D2 auto query in auto and manual mode with C11's
+ *      exclusions. The raw index results (ids, scores, via, in order, limit +
+ *      4) and the rendered bundles must be identical.
+ *   4. C11: the research replay's bundles against C11's harness index
+ *      (`datasets/pm.c11.ts`, shown byte-identical to production's
+ *      ContextService on the frozen files by package 1d). A bundle either is
+ *      byte-identical or, when it holds the same items with the same multiset
+ *      of fused scores in another order, counts as a history-order swap
+ *      (keyword-ranked units whose bm25 values differ by the drift that index
+ *      history causes: the replay indexes block by block, as production does
+ *      live; C11 builds each as-of in one pass). Package 1d's own C11 result
+ *      is reported beside it. Local only: cached bge-base vectors, no model
+ *      call.
  *
  *   bun research/hindsight/harness/c12.ts <6216bae checkout>   → P/batch1/1g/c12.json
  */
@@ -50,24 +54,18 @@ function sh(cmd: string[], cwd: string): { code: number; out: string } {
 	return { code: p.exitCode ?? -1, out: `${p.stdout.toString()}${p.stderr.toString()}` };
 }
 
-/** Part 1: changes under src/ and tests/ since the base; each must be an added `export `. */
-export function sourceDiff(root: string): { files: string[]; neutral: boolean; offending: string[] } {
-	const names = sh(["git", "diff", "--name-only", BASE, "--", "src", "tests"], root).out.split("\n").filter(Boolean);
-	const diff = sh(["git", "diff", "-U0", BASE, "--", "src", "tests"], root).out.split("\n");
-	const removed: string[] = [];
-	const added: string[] = [];
-	for (const l of diff) {
-		if (l.startsWith("---") || l.startsWith("+++")) continue;
-		if (l.startsWith("-")) removed.push(l.slice(1));
-		else if (l.startsWith("+")) added.push(l.slice(1));
-	}
-	const offending: string[] = [];
-	if (removed.length !== added.length) offending.push(`removed ${removed.length} lines, added ${added.length}`);
-	removed.forEach((r, i) => {
-		const a = added[i] ?? "";
-		if (a !== `export ${r}`) offending.push(`- ${r}\n+ ${a}`);
-	});
-	return { files: names, neutral: offending.length === 0, offending };
+/** Part 1 (information only): the src/ and tests/ diff since the base, per file (worktree, uncommitted edits included). */
+export function sourceDiff(root: string): { files: { file: string; added: number; removed: number }[] } {
+	const files = sh(["git", "diff", "--numstat", BASE, "--", "src", "tests"], root)
+		.out.split("\n")
+		.filter(Boolean)
+		.map(l => {
+			const [a, r, file] = l.split("\t");
+			return { file: file ?? "", added: Number(a), removed: Number(r) };
+		});
+	const untracked = sh(["git", "ls-files", "--others", "--exclude-standard", "--", "src", "tests"], root).out.split("\n").filter(Boolean);
+	for (const f of untracked) files.push({ file: `${f} (untracked)`, added: fs.readFileSync(path.join(root, f), "utf8").split("\n").length, removed: 0 });
+	return { files };
 }
 
 /** Part 2: per-test outcomes of `bun test tests/unit`. */
@@ -89,8 +87,10 @@ function keepOpen(e: Embedder): Embedder {
 	return { model: e.model, embed: (t, r) => e.embed(t, r), close: async () => {} };
 }
 
-/** Part 3: A.prod bundles vs the C11 harness index at C11's as-of times. */
-async function armVsC11(out: string): Promise<Record<string, unknown>> {
+type IndexClass = NonNullable<ConstructorParameters<typeof ProductionArm>[0]["indexClass"]>;
+
+/** Parts 3 and 4: A.prod on this checkout's and on 6216bae's BrainIndex, and against the C11 harness index, at C11's as-of times. */
+async function armVsC11(out: string, BaseIndex: IndexClass) {
 	const D2 = privatePath("d2-pm");
 	const corpus = path.join(D2, "corpus");
 	const read = <T>(f: string): T => JSON.parse(fs.readFileSync(assertPrivate(path.join(corpus, f)), "utf8")) as T;
@@ -115,6 +115,10 @@ async function armVsC11(out: string): Promise<Record<string, unknown>> {
 	const index = new TimelineIndex(timeline);
 	const arm = new ProductionArm({ id: "A.prod", dir: path.join(work, "arm"), embedder: keepOpen(embedder), overfetch: false });
 	const replay = new Replay(index, arm, { runDir: work, snapshotEvery: 1_000_000 });
+	const baseWork = ensurePrivateDir(path.join(work, "base"));
+	const baseArm = new ProductionArm({ id: "A.prod", dir: path.join(baseWork, "arm"), embedder: keepOpen(embedder), overfetch: false, indexClass: BaseIndex });
+	const baseReplay = new Replay(index, baseArm, { runDir: baseWork, snapshotEvery: 1_000_000 });
+	const vsBase = { comparisons: 0, identical: 0, differ: 0, diffs: [] as unknown[] };
 	const harness = new HarnessIndex(new BrainIndex({ dbPath: path.join(work, "harness.sqlite"), embedder: keepOpen(embedder), queryEmbedMs: 600_000 }), items, removals);
 	const spec = getArm("A.prod");
 	const rows: Record<string, unknown>[] = [];
@@ -124,8 +128,10 @@ async function armVsC11(out: string): Promise<Record<string, unknown>> {
 	const diffs: unknown[] = [];
 	try {
 		await replay.start();
+		await baseReplay.start();
 		for (const r of c11.results) {
 			await replay.advanceTo(r.asOf);
+			await baseReplay.advanceTo(r.asOf);
 			await harness.advance(r.asOf);
 			let same = 0;
 			let diff = 0;
@@ -146,6 +152,16 @@ async function armVsC11(out: string): Promise<Record<string, unknown>> {
 						}
 					}
 					const rec = await answerQuery(arm, spec, index, rq, { timeoutMs: 600_000 });
+					// Part 3: research vs 6216bae, raw index results and bundles.
+					const baseRec = await answerQuery(baseArm, spec, index, rq, { timeoutMs: 600_000 });
+					const raw = async (x: ProductionArm) => JSON.stringify((await x.candidates(rq, 0)).map(c => [c.ref, c.score, c.via]));
+					const [rawR, rawB] = [await raw(arm), await raw(baseArm)];
+					vsBase.comparisons++;
+					if (rawR === rawB && rec.bundle === baseRec.bundle && !rec.error && !baseRec.error) vsBase.identical++;
+					else {
+						vsBase.differ++;
+						if (vsBase.diffs.length < 20) vsBase.diffs.push({ asOf: r.asOf, q: rq.queryId, rawResearch: rawR.slice(0, 2000), rawBase: rawB.slice(0, 2000), bundleSame: rec.bundle === baseRec.bundle });
+					}
 					const hItems = await harness.search(sq);
 					const want = formatBundle(hItems, budget);
 					if (rec.bundle === want && !rec.error) same++;
@@ -174,10 +190,11 @@ async function armVsC11(out: string): Promise<Record<string, unknown>> {
 		}
 	} finally {
 		await arm.close();
+		await baseArm.close();
 		harness.index.close();
 		await embedder.close();
 	}
-	return { comparisons: identical + differ, identical, differ, historyOrder, rows, diffs, embedCache: { hits: embedder.hits, misses: embedder.misses } };
+	return { vsBase, vsC11: { comparisons: identical + differ, identical, differ, historyOrder, rows, diffs }, embedCache: { hits: embedder.hits, misses: embedder.misses } };
 }
 
 if (import.meta.main) {
@@ -186,30 +203,38 @@ if (import.meta.main) {
 	const head = sh(["git", "rev-parse", "HEAD"], base).out.trim();
 	if (!head.startsWith(BASE)) throw new Error(`base checkout is at ${head}, not ${BASE}`);
 	const root = repoRoot();
-	const out = ensurePrivateDir(privatePath("batch1", "1g"));
+	// HSR_C12_OUT: another package's output directory under P (default package 1g's).
+	const out = ensurePrivateDir(process.env.HSR_C12_OUT ? assertPrivate(process.env.HSR_C12_OUT) : privatePath("batch1", "1g"));
 	const source = sourceDiff(root);
 	const research = unitOutcomes(root, path.join(out, "c12-junit-research.xml"));
 	const baseline = unitOutcomes(base, path.join(out, "c12-junit-base.xml"));
-	const names = [...new Set([...Object.keys(research.outcomes), ...Object.keys(baseline.outcomes)])].sort();
-	const unitDiffs = names.filter(n => research.outcomes[n] !== baseline.outcomes[n]).map(n => ({ test: n, research: research.outcomes[n] ?? null, base: baseline.outcomes[n] ?? null }));
-	console.log(`unit: research ${research.pass} pass / ${research.fail} fail, base ${baseline.pass} / ${baseline.fail}, differing ${unitDiffs.length}`);
+	const baseNames = Object.keys(baseline.outcomes).sort();
+	const unitDiffs = baseNames.filter(n => research.outcomes[n] !== baseline.outcomes[n]).map(n => ({ test: n, research: research.outcomes[n] ?? null, base: baseline.outcomes[n] ?? null }));
+	const researchOnly = Object.keys(research.outcomes)
+		.filter(n => !(n in baseline.outcomes))
+		.sort()
+		.map(n => ({ test: n, outcome: research.outcomes[n] }));
+	const unitOk = baseNames.length > 0 && unitDiffs.length === 0 && researchOnly.every(t => t.outcome !== "fail") && research.code === 0 && baseline.code === 0;
+	console.log(`unit: research ${research.pass} pass / ${research.fail} fail, base ${baseline.pass} / ${baseline.fail}, base tests differing ${unitDiffs.length}, research-only ${researchOnly.length}`);
+	const { BrainIndex: BaseIndex } = (await import(path.join(base, "src", "brain", "index.ts"))) as { BrainIndex: IndexClass };
 	const c11Report = JSON.parse(fs.readFileSync(assertPrivate(privatePath("d2-pm", "c11", "c11-c13.json")), "utf8")) as { ranAt: string; c11: { comparisons: number; differ: number } };
 	const c11Result = { ranAt: c11Report.ranAt, ...c11Report.c11, source: "P/d2-pm/c11/c11-c13.json (datasets/pm.c11.ts, package 1d)" };
-	const arm = await armVsC11(out);
+	const arm = await armVsC11(out, BaseIndex);
 	const report = {
 		ranAt: new Date().toISOString(),
 		researchHead: sh(["git", "rev-parse", "HEAD"], root).out.trim(),
 		base: head,
 		source,
-		unit: { research: { code: research.code, pass: research.pass, fail: research.fail, tests: names.length }, base: { code: baseline.code, pass: baseline.pass, fail: baseline.fail }, differing: unitDiffs },
-		armVsC11: arm,
-		c11: c11Result,
-		// C12 as defined (§6): source neutral, unit tests identical, C11 identical on the research branch.
-		identical: source.neutral && unitDiffs.length === 0 && research.code === baseline.code && c11Result.differ === 0 && c11Result.comparisons > 0,
-		// The arm path (A.prod through the replay): every bundle identical or a history-order swap.
-		armEquivalent: arm.differ === arm.historyOrder,
+		unit: { research: { code: research.code, pass: research.pass, fail: research.fail, tests: Object.keys(research.outcomes).length }, base: { code: baseline.code, pass: baseline.pass, fail: baseline.fail, tests: baseNames.length }, differing: unitDiffs, researchOnly, ok: unitOk },
+		searchVsBase: arm.vsBase,
+		armVsC11: arm.vsC11,
+		embedCache: arm.embedCache,
+		c11Package1d: c11Result,
+		// C12 by behaviour: unit tests, the flags-off search path vs 6216bae, and the replay vs C11.
+		identical: unitOk && arm.vsBase.comparisons > 0 && arm.vsBase.differ === 0 && arm.vsC11.differ === arm.vsC11.historyOrder,
 	};
 	writePrivate(path.join(out, "c12.json"), JSON.stringify(report, null, 1));
-	console.log(JSON.stringify({ identical: report.identical, armEquivalent: report.armEquivalent, c11: c11Result, source: { files: source.files, neutral: source.neutral }, unit: report.unit, arm: { comparisons: arm.comparisons, differ: arm.differ, historyOrder: arm.historyOrder } }, null, 1));
-	process.exit(report.identical && report.armEquivalent ? 0 : 1);
+	const { rows: _rows, diffs: _diffs, ...vsC11 } = arm.vsC11;
+	console.log(JSON.stringify({ identical: report.identical, source: source.files.map(f => f.file), unit: { ...report.unit, differing: unitDiffs.length, researchOnly: researchOnly.length }, searchVsBase: { comparisons: arm.vsBase.comparisons, differ: arm.vsBase.differ }, vsC11, c11Package1d: c11Result }, null, 1));
+	process.exit(report.identical ? 0 : 1);
 }

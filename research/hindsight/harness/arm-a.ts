@@ -13,9 +13,12 @@
  *           the index for (limit + 4) · 2^r hits.
  *
  * Units: an item's `unit` block gives production's draft fields (D2 builds
- * them with production's adapters). Items without one (LME without copies,
- * synthetic fixtures) map as production would: memory and note items are
- * library units (`l:<id>`-style ids are kept as given, path `<id>.md`,
+ * them with production's adapters). Session units are built as production's
+ * `entryUnit` builds them: text trimmed (`contentText`), owner and agent
+ * wikilinks as `links-to`, and without `unit.ts` (the LongMemEval turns) the
+ * message time `mentionedAt` as the entry timestamp, so the label shows the
+ * date. Items without a `unit` block (synthetic fixtures) map as production
+ * would: memory and note items are library units (`l:<id>`-style ids are kept as given, path `<id>.md`,
  * supersession as `supersedes` / `superseded-by` links), docs are doc units,
  * owner / agent / summary are embedded session units, tool output is a
  * session unit without a vector. Session units with `unit.copies` are one
@@ -33,6 +36,7 @@ import * as path from "node:path";
 import { BrainIndex } from "../../../src/brain/index";
 import type { BrainExperiments, Embedder, GraphExperiment, MemoryBasis, SearchQuery, TemporalExperiment, UnitDraft } from "../../../src/core/types";
 import { OmpWorkerEmbedder } from "../../../src/embed/omp-worker";
+import { wikiLinks } from "../../../src/library/frontmatter";
 import { assertPrivate, ensurePrivateDir, privateRoot, writePrivate } from "../tools/paths";
 import { registerArm } from "./arm";
 import type { ArmContext, Candidate, CandidateType, HistoryItem, MemoryArm, RecallQuery, SettleResult } from "./types";
@@ -65,11 +69,10 @@ export interface ProductionArmOptions {
 	 */
 	experiments?: BrainExperiments;
 	/**
-	 * Index items without a production `ts` (LME turns) with `ts` = their
-	 * mention time, for the time features (M3, M1 date prefix). Rendering is
-	 * unchanged: a candidate's `when` stays what production's draft gives.
+	 * The index class (default: this checkout's production BrainIndex). C12
+	 * passes 6216bae's class to replay the same arm on the base code.
 	 */
-	timeFromMention?: boolean;
+	indexClass?: new (opts: { dbPath: string; embedder?: Embedder | null; queryEmbedMs?: number }) => BrainIndex;
 }
 
 /** Experiment settings for the run manifest (functions and model objects as names). */
@@ -102,7 +105,7 @@ export function draftOf(item: HistoryItem, unitId?: string, unitPath?: string): 
 		if (u.scope) d.scope = u.scope;
 		if (u.ts) d.ts = u.ts;
 		if (u.links) d.links = u.links;
-		return d;
+		return d.source === "session" ? asSessionUnit(d, item) : d;
 	}
 	const m = item.memory;
 	if (item.kind === "memory" || item.kind === "note") {
@@ -131,6 +134,22 @@ export function draftOf(item: HistoryItem, unitId?: string, unitPath?: string): 
 		ts: item.mentionedAt,
 	};
 	if (item.project) d.project = item.project;
+	return d.source === "session" ? asSessionUnit(d, item) : d;
+}
+
+/**
+ * Production's session unit (`entryUnit`): `contentText` trims the message
+ * text, the entry timestamp is its time (here the mention time when the item
+ * names none), and owner and agent words link to the notes they name. A
+ * no-op for units built by production's adapters (D2, D3).
+ */
+function asSessionUnit(d: UnitDraft, item: HistoryItem): UnitDraft {
+	d.text = d.text.trim();
+	d.ts ??= item.mentionedAt;
+	if (!d.links && (d.kind === "owner" || d.kind === "agent")) {
+		const links = wikiLinks(d.text).map((t): [string, string] => ["links-to", t]);
+		if (links.length) d.links = links;
+	}
 	return d;
 }
 
@@ -173,7 +192,6 @@ export class ProductionArm implements MemoryArm {
 			overfetch: o.overfetch,
 			embedder: o.embedder?.model ?? null,
 			...(o.experiments ? { experiments: describeExperiments(o.experiments) } : {}),
-			...(o.timeFromMention ? { timeFromMention: true } : {}),
 		};
 		const dir = ensurePrivateDir(o.dir);
 		this.#dbPath = path.join(dir, "index.sqlite");
@@ -188,7 +206,7 @@ export class ProductionArm implements MemoryArm {
 		let experiments: BrainExperiments | undefined = ex?.rerank ? { ...ex, rerank: { ...ex.rerank, text: u => this.#unitText(u.id, u.path) } } : ex;
 		// G-adj places session units by their items (order keys, parent entry).
 		if (experiments?.graph && !experiments.graph.position) experiments = { ...experiments, graph: { ...experiments.graph, position: d => this.#position(d) } };
-		return new BrainIndex({ dbPath: this.#dbPath, embedder: keepOpen(this.#o.embedder), queryEmbedMs: this.#o.queryEmbedMs ?? 600_000, ...(experiments ? { experiments } : {}) });
+		return new (this.#o.indexClass ?? BrainIndex)({ dbPath: this.#dbPath, embedder: keepOpen(this.#o.embedder), queryEmbedMs: this.#o.queryEmbedMs ?? 600_000, ...(experiments ? { experiments } : {}) });
 	}
 
 	/**
@@ -221,7 +239,6 @@ export class ProductionArm implements MemoryArm {
 		const cap = capOf(item);
 		const caps = this.#o.caps;
 		if (caps && cap !== "none") d.text = d.text.slice(0, caps[cap]);
-		if (this.#o.timeFromMention && d.ts === undefined) d.ts = item.mentionedAt;
 		return d;
 	}
 
@@ -237,7 +254,10 @@ export class ProductionArm implements MemoryArm {
 		for (const it of items) {
 			put.run(it.id, it.version, JSON.stringify(it));
 			const copies = it.unit?.copies;
-			if (draftOf(it).source === "session" && copies?.length) {
+			const base = draftOf(it);
+			// Production indexes no session unit without words (entryUnit returns none for an empty message).
+			if (base.source === "session" && !base.text) continue;
+			if (base.source === "session" && copies?.length) {
 				// One production unit per physical copy, indexed once the copy is available.
 				for (const c of copies) {
 					if (this.#copies.has(c.id) || Date.parse(c.availableAt) > watermark) continue;
@@ -314,8 +334,7 @@ export class ProductionArm implements MemoryArm {
 			if (d.kind === "memory" && d.state !== "active") continue;
 			const type: CandidateType = d.source === "library" ? (d.kind === "memory" ? "memory" : "note") : d.source;
 			const c: Candidate = { ref: d.id, text: d.text, label: d.title, lineage: [{ source: it.id, version: it.version }], score: hit.score, via: [...hit.via], type };
-			const when = this.#o.timeFromMention ? draftOf(it, hit.unit.id, hit.unit.path).ts : d.ts;
-			if (when) c.when = when;
+			if (d.ts) c.when = d.ts;
 			if (d.project) c.project = d.project;
 			const basis = (it.unit?.basis ?? it.memory?.basis) as MemoryBasis | undefined;
 			if (d.kind === "memory" && d.memoryKind && d.state && basis) c.memory = { kind: d.memoryKind, basis, state: d.state, scope: d.scope ?? "all" };
@@ -425,13 +444,13 @@ registerArm({
 
 registerArm({
 	id: "B.temp",
-	description: "A + M3 temporal parts (config.temporal: TemporalExperiment, frozen on dev); time features read the mention time",
+	description: "A + M3 temporal parts (config.temporal: TemporalExperiment, frozen on dev); time features read the unit time (session units: mention time)",
 	resolver: true,
 	llmIngest: false,
 	factory: async ctx => {
 		const temporal = ctx.config.temporal as TemporalExperiment | undefined;
 		if (!temporal || !(temporal.arm || temporal.prox || temporal.recency)) throw new Error(`arm B.temp: config.temporal names no part (${JSON.stringify(temporal)})`);
-		return new ProductionArm({ id: "B.temp", dir: path.join(ctx.runDir, "arm"), embedder: embedderFactory(ctx), caps: frozenCaps(ctx), overfetch: true, experiments: { temporal }, timeFromMention: true });
+		return new ProductionArm({ id: "B.temp", dir: path.join(ctx.runDir, "arm"), embedder: embedderFactory(ctx), caps: frozenCaps(ctx), overfetch: true, experiments: { temporal } });
 	},
 });
 
