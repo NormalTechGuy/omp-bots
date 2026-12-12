@@ -8,13 +8,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { formatBundle } from "../../../src/brain/service";
 import { ensurePrivateDir, privatePath, writePrivate } from "../tools/paths";
-import type { ArmSpec } from "./arm";
-import { resolve } from "./authority";
+import { type ArmSpec, getArm } from "./arm";
+import { type AuthoritySetup, resolve } from "./authority";
 import { readQueries } from "./manifest";
 import { INFERRED_LABEL, renderBundle, toBundleItem } from "./render";
 import { Replay, TimelineIndex } from "./replay";
+import { HsrStop } from "./llm";
 import { answerQuery, runArm } from "./run";
-import { type Candidate, type HistoryItem, type HistoryMemory, itemVersion, type MemoryArm, type RecallQuery, type Removal, type Timeline } from "./types";
+import { type Candidate, type HistoryItem, type HistoryMemory, itemVersion, type MemoryArm, type QueryRecord, type RecallQuery, type Removal, type Timeline } from "./types";
 
 const ROOT = ensurePrivateDir(privatePath("tmp", `1a-tests-${crypto.randomUUID().slice(0, 8)}`));
 afterAll(() => fs.rmSync(ROOT, { recursive: true, force: true }));
@@ -49,6 +50,8 @@ class KwArm implements MemoryArm {
 	ingested: string[] = [];
 	/** Returns these extra candidates verbatim (to test the resolver against a misbehaving arm). */
 	inject: Candidate[] = [];
+	/** candidates() throws this for the named query ids (once each). */
+	failOn = new Map<string, Error>();
 	constructor(readonly dir: string) {}
 	async ingest(items: HistoryItem[], removed: string[] = [], asOf?: string) {
 		for (const it of items) {
@@ -65,6 +68,11 @@ class KwArm implements MemoryArm {
 		return this.settleResult;
 	}
 	async candidates(q: RecallQuery, round: number): Promise<Candidate[]> {
+		const fail = this.failOn.get(q.queryId);
+		if (fail) {
+			this.failOn.delete(q.queryId);
+			throw fail;
+		}
 		const words = q.text.toLowerCase().match(/[a-z0-9-]+/g) ?? [];
 		const scored = [...this.store.values()]
 			.map(it => ({ it, s: words.filter(w => it.text.toLowerCase().includes(w)).length }))
@@ -89,6 +97,7 @@ class KwArm implements MemoryArm {
 	async close() {}
 }
 
+const NA: AuthoritySetup = { notApplicable: "fixture without owner overlay" };
 const SPEC: ArmSpec = { id: "kw", description: "fixture", resolver: true, llmIngest: false, factory: async () => new KwArm(ROOT) };
 const q = (id: string, text: string, now: string, extra: Partial<RecallQuery> = {}): RecallQuery => ({ queryId: id, text, project: "kestrel", now, mode: "manual", budgetBytes: 12_000, limit: 12, ...extra });
 
@@ -102,7 +111,7 @@ function setup(items: HistoryItem[], removals: Removal[] = [], every = 50) {
 }
 async function ask(s: ReturnType<typeof setup>, query: RecallQuery) {
 	await s.replay.advanceTo(query.now);
-	return answerQuery(s.arm, SPEC, s.index, query);
+	return answerQuery(s.arm, SPEC, s.index, query, { authority: NA });
 }
 const refs = (r: { items: { ref: string }[] }) => r.items.map(i => i.ref);
 
@@ -117,7 +126,7 @@ describe("C13 replay sentinels", () => {
 		// An arm that leaks a future version anyway is cut by the resolver.
 		const fut = s.tl.items[1] as HistoryItem;
 		s.arm.inject = [{ ref: "future", text: fut.text, label: "Owner", lineage: [{ source: "future", version: fut.version }], score: 9, via: ["keyword"], type: "session" }];
-		const r2 = await answerQuery(s.arm, SPEC, s.index, q("q2", "heron plan", T(3)));
+		const r2 = await answerQuery(s.arm, SPEC, s.index, q("q2", "heron plan", T(3)), { authority: NA });
 		expect(r2.resolver.future_drop).toBe(1);
 		expect(r2.bundle).not.toContain("sentinel-future");
 		s.arm.inject = [];
@@ -139,7 +148,7 @@ describe("C13 replay sentinels", () => {
 		expect(refs(r)).toEqual(["s:old/e1"]);
 		expect(s.index.at("s:new/e1", T(3))?.id).toBe("s:old/e1");
 		// The copy as a visible key hides the entry.
-		const r2 = await answerQuery(s.arm, SPEC, s.index, q("q2", "osprey freeze", T(3), { visibleKeys: ["s:new/e1"] }));
+		const r2 = await answerQuery(s.arm, SPEC, s.index, q("q2", "osprey freeze", T(3), { visibleKeys: ["s:new/e1"] }), { authority: NA });
 		expect(r2.items).toEqual([]);
 		expect(r2.resolver.visible_drop).toBe(1);
 	});
@@ -182,7 +191,7 @@ describe("C13 replay sentinels", () => {
 		expect(refs(r2)).toContain("n2");
 		// A stale version from a misbehaving arm is dropped.
 		s.arm.inject = [{ ref: "n1-old", text: v1.text, label: "Note", lineage: [{ source: "n1", version: v1.version }], score: 9, via: ["keyword"], type: "note" }];
-		const r3 = await answerQuery(s.arm, SPEC, s.index, q("q3", "grebe deadline", T(4)));
+		const r3 = await answerQuery(s.arm, SPEC, s.index, q("q3", "grebe deadline", T(4)), { authority: NA });
 		expect(r3.resolver.lifecycle_drop).toBe(1);
 		s.arm.inject = [];
 		const r4 = await ask(s, q("q4", "grebe deadline vendor", T(6)));
@@ -236,6 +245,9 @@ describe("C13 replay sentinels", () => {
 		// A new process (new arm instance) resumes from snapshots.json.
 		const arm2 = new KwArm(s.dir);
 		const replay2 = new Replay(s.index, arm2, { runDir: s.dir, snapshotEvery: 3 });
+		// Another timeline (or arm/config/code binding) may not reuse these snapshots.
+		const other = new TimelineIndex({ datasetId: "fixture", items: items.slice(0, 5), removals: [] });
+		await expect(new Replay(other, new KwArm(s.dir), { runDir: s.dir, snapshotEvery: 3 }).start()).rejects.toThrow(/binding mismatch/);
 		await replay2.start();
 		await replay2.advanceTo(T(9));
 		expect(replay2.stats.restores).toBe(1);
@@ -252,7 +264,7 @@ describe("C13 replay sentinels", () => {
 	test("runArm writes a manifest and one record per query", async () => {
 		const items = [item({ id: "r1", text: "tern roadmap", availableAt: T(1) }), item({ id: "r2", text: "tern roadmap v2", availableAt: T(3) })];
 		const runsDir = ensurePrivateDir(path.join(ROOT, "runs"));
-		const m = await runArm({ spec: SPEC, arm: new KwArm(ensurePrivateDir(path.join(ROOT, "rundir"))), timeline: { datasetId: "fixture", items, removals: [] }, queries: [q("late", "tern roadmap", T(4)), q("early", "tern roadmap", T(2))], split: "dev", variant: "t", runsDir });
+		const m = await runArm({ spec: SPEC, arm: new KwArm(ensurePrivateDir(path.join(ROOT, "rundir"))), timeline: { datasetId: "fixture", items, removals: [] }, queries: [q("late", "tern roadmap", T(4)), q("early", "tern roadmap", T(2))], split: "dev", variant: "t", runsDir, authority: NA });
 		expect(m.status).toBe("ok");
 		const recs = readQueries(m.runDir);
 		expect(recs.map(r => r.queryId)).toEqual(["early", "late"]);
@@ -273,19 +285,19 @@ describe("resolver and renderer", () => {
 		await s.replay.advanceTo(T(2));
 		const cands = await s.arm.candidates(q("q", "heron reviews", T(2)), 0);
 		const fact: Candidate = { ref: "fact-1", text: "heron reviews skip approval", label: "Fact", lineage: [{ source: "s1", version: rec.version }], score: 1, via: ["fact"], type: "fact", conflictsWith: "own" };
-		const manual = await resolve([...cands, fact], q("q", "heron reviews", T(2)), { view: s.index, overlay: async () => ["own"] });
+		const manual = await resolve([...cands, fact], q("q", "heron reviews", T(2)), { view: s.index, authority: NA });
 		expect(manual.counts.scope_drop).toBe(1);
 		expect(manual.items[0]?.ref).toBe("own");
 		expect(manual.items[0]?.cls).toBe("owner");
 		expect(manual.items.find(i => i.ref === "obs")?.cls).toBe("inferred");
 		expect(manual.items.find(i => i.ref === "fact-1")?.conflictLabel).toBe("conflicts with owner decision own");
-		const auto = await resolve([...cands, fact], q("q", "heron reviews", T(2), { mode: "auto" }), { view: s.index });
+		const auto = await resolve([...cands, fact], q("q", "heron reviews", T(2), { mode: "auto" }), { view: s.index, authority: NA });
 		expect(auto.counts.conflict_drop).toBe(1);
 		const r = renderBundle(q("q", "heron reviews", T(2)), manual.items);
 		expect(r.bundle).toContain(`${INFERRED_LABEL} Memory obs`);
 		expect(r.bundle).toContain("[conflicts with owner decision own]");
 		// Unknown lineage fails closed.
-		const lost = resolve([{ ...fact, ref: "x", lineage: [{ source: "nope", version: "v" }] }], q("q", "heron", T(2)), { view: s.index });
+		const lost = resolve([{ ...fact, ref: "x", lineage: [{ source: "nope", version: "v" }] }], q("q", "heron", T(2)), { view: s.index, authority: NA });
 		expect((await lost).counts.lineage_drop).toBe(1);
 	});
 
@@ -300,9 +312,158 @@ describe("resolver and renderer", () => {
 		expect(res.bundleBytes).toBeLessThanOrEqual(1200);
 		expect(res.budgetCut).toBeGreaterThan(0);
 		const cands = await s.arm.candidates(qq, 0);
-		const resolved = (await resolve(cands, qq, { view: s.index })).items;
+		const resolved = (await resolve(cands, qq, { view: s.index, authority: NA })).items;
 		const prod = formatBundle(resolved.slice(0, 8).map(c => toBundleItem(c, ["plover", "estimate"])), 1200);
 		expect(res.bundle).toBe(prod);
 		expect(new Set(res.items.map(i => i.key)).size).toBe(res.items.length);
+	});
+});
+
+describe("R1 fixes (Delta 2 items 6-8)", () => {
+	const fakeAuthority = (overlay: () => Promise<string[]>): AuthoritySetup =>
+		({ overlay, conflict: { check: { contradicted: async () => [] }, owners: { current: () => [] } } }) as unknown as AuthoritySetup;
+
+	test("F is strictly empty: no resolver, no overlay, a candidate is an error", async () => {
+		const F = getArm("F");
+		expect(F.resolver).toBe(false);
+		expect(F.strictEmpty).toBe(true);
+		const s = setup([memory("own", "lark rule two approvals", T(1))]);
+		await s.replay.start();
+		await s.replay.advanceTo(T(2));
+		const floor = await F.factory({ runDir: s.dir, datasetId: "fixture", config: {} });
+		// Even with an overlay that matches exactly, F renders nothing.
+		const rec = await answerQuery(floor, F, s.index, q("q", "lark rule two approvals", T(2)), { authority: fakeAuthority(async () => ["own"]) });
+		expect(rec.bundle).toBe("");
+		expect(rec.bundleBytes).toBe(0);
+		expect(rec.items).toEqual([]);
+		expect(rec.resolver.overlay_added).toBe(0);
+		await expect(answerQuery(s.arm, F, s.index, q("q", "lark rule", T(2)))).rejects.toThrow(/floor arm/);
+	});
+
+	test("hard stops and resolver errors propagate; only the arm's own recall error is scored empty", async () => {
+		const s = setup([item({ id: "h1", text: "harrier report", availableAt: T(1) })]);
+		await s.replay.start();
+		await s.replay.advanceTo(T(2));
+		s.arm.failOn.set("stop", new HsrStop("ledger cap reached"));
+		await expect(answerQuery(s.arm, SPEC, s.index, q("stop", "harrier", T(2)), { authority: NA })).rejects.toBeInstanceOf(HsrStop);
+		s.arm.failOn.set("broken", new Error("index unreadable"));
+		const rec = await answerQuery(s.arm, SPEC, s.index, q("broken", "harrier", T(2)), { authority: NA });
+		expect(rec.error).toContain("index unreadable");
+		expect(rec.bundle).toBe("");
+		const throwing = fakeAuthority(async () => {
+			throw new Error("overlay embedder down");
+		});
+		await expect(answerQuery(s.arm, SPEC, s.index, q("guard", "harrier", T(2)), { authority: throwing })).rejects.toThrow(/overlay embedder down/);
+		// A resolver arm without an authority setup is refused.
+		await expect(answerQuery(s.arm, SPEC, s.index, q("none", "harrier", T(2)))).rejects.toThrow(/no authority setup/);
+	});
+
+	test("D1 complete-history mode: the whole supplied history is reachable, only on D1", async () => {
+		const items = [item({ id: "t/s000/t000", text: "ibis trip in may", availableAt: T(1) }), item({ id: "t/s001/t000", text: "ibis trip moved", availableAt: T(5) })];
+		const cq = q("cq", "ibis trip", T(3), { history: "complete", historyAsOf: T(6) });
+		const runsDir = ensurePrivateDir(path.join(ROOT, "runs-d1"));
+		const m = await runArm({ spec: SPEC, arm: new KwArm(ensurePrivateDir(path.join(ROOT, "d1arm"))), timeline: { datasetId: "d1/t", items, removals: [] }, queries: [cq], split: "dev", variant: "complete", runsDir, authority: NA });
+		const [rec] = readQueries(m.runDir);
+		expect(refs(rec as QueryRecord).sort()).toEqual(["t/s000/t000", "t/s001/t000"]);
+		expect(rec?.resolver.future_drop).toBe(0);
+		expect(rec?.now).toBe(T(3));
+		const run = (datasetId: string, qq: RecallQuery) =>
+			runArm({ spec: SPEC, arm: new KwArm(ensurePrivateDir(path.join(ROOT, `x-${crypto.randomUUID().slice(0, 6)}`))), timeline: { datasetId, items, removals: [] }, queries: [qq], split: "dev", variant: "x", runsDir, authority: NA });
+		await expect(run("d2-pm", cq)).rejects.toThrow(/only allowed on D1/);
+		await expect(run("d1/t", { ...cq, historyAsOf: T(5) })).rejects.toThrow(/does not follow every item/);
+		// Without the mode the cut is `now` (strict as for D2/D3).
+		const strict = await run("d1/t", { ...cq, queryId: "strict", history: undefined, historyAsOf: undefined } as RecallQuery);
+		expect(refs(readQueries(strict.runDir)[0] as QueryRecord)).toEqual(["t/s000/t000"]);
+	});
+
+	/** Re-dated doc (same version, new date), edit, deletion, re-add after removal, copy, late physical copy. */
+	function richTimeline(): Timeline {
+		const doc1 = item({ id: "d:kite/README.md", kind: "doc", title: "README.md", text: "kite runbook steps", availableAt: T(1), canonicalKey: "d:kite/README.md@1", blockId: "v1", unit: { source: "doc", path: "README.md", ts: T(1) } });
+		const doc2 = { ...doc1, availableAt: T(4), mentionedAt: T(4), canonicalKey: "d:kite/README.md@4", blockId: "v4", unit: { source: "doc" as const, path: "README.md", ts: T(4) } };
+		const n1 = item({ id: "n1", kind: "note", title: "Note", text: "kite deadline march", availableAt: T(1) });
+		const n1b = { ...n1, text: "kite deadline april", availableAt: T(5), blockId: "b-n1-5" };
+		n1b.version = itemVersion(n1b);
+		const n2 = item({ id: "n2", kind: "note", title: "Note", text: "kite vendor list", availableAt: T(1) });
+		const n3 = item({ id: "n3", kind: "note", title: "Note", text: "kite parking idea", availableAt: T(1) });
+		const n3back = { ...n3, availableAt: T(5), mentionedAt: T(5), blockId: "b-n3-5" };
+		const c1 = item({ id: "s:old/e9", text: "kite release freeze", availableAt: T(2), canonicalKey: "e9", unit: { source: "session", path: "old.jsonl", copies: [{ id: "s:fork/e9", availableAt: T(7), path: "fork.jsonl" }] } });
+		const c2 = { ...c1, id: "s:new/e9", blockId: "b-copy", availableAt: T(3) };
+		return {
+			datasetId: "fixture",
+			items: [doc1, doc2, n1, n1b, n2, n3, n3back, c1, c2],
+			removals: [
+				{ id: "n2", at: T(6), reason: "deleted" },
+				{ id: "n3", at: T(3), reason: "deleted" },
+			],
+		};
+	}
+	const richQueries = () => [2, 3, 4, 5, 6, 7, 8].map(h => q(`k${h}`, "kite runbook deadline vendor parking release", T(h, 30)));
+
+	test("snapshot restore reproduces uninterrupted ingest (latest metadata and dates), in any query order", async () => {
+		const tl = richTimeline();
+		const idx = new TimelineIndex(tl);
+		expect(idx.at("d:kite/README.md", T(5))?.current?.mentionedAt).toBe(T(4));
+		expect(idx.at("d:kite/README.md", T(5))?.current?.unit?.ts).toBe(T(4));
+		expect(idx.at("n3", T(4))?.removed).toBe(true);
+		expect(idx.at("n3", T(6))?.current?.mentionedAt).toBe(T(5));
+		const qs = richQueries();
+		// Uninterrupted: one replay, no intermediate snapshots, time order.
+		const u = setup(tl.items, tl.removals, 1_000_000);
+		await u.replay.start();
+		const truth = new Map<string, { bundle: string; store: string }>();
+		for (const qq of qs) {
+			const r = await ask(u, qq);
+			truth.set(qq.queryId, { bundle: r.bundle, store: JSON.stringify([...u.arm.store.values()].sort((a, b) => (a.id < b.id ? -1 : 1))) });
+		}
+		expect(truth.get("k5")?.bundle).toContain("2031-03-01 04:00");
+		expect(truth.get("k5")?.bundle).toContain("april");
+		expect(truth.get("k6")?.bundle).toContain("parking");
+		expect(truth.get("k4")?.bundle).not.toContain("parking");
+		// Interrupted: a snapshot after every block, shuffled query order (restores), then a fresh process.
+		const r = setup(tl.items, tl.removals, 1);
+		await r.replay.start();
+		for (const qq of [qs[4], qs[1], qs[6], qs[0], qs[3], qs[2], qs[5]] as RecallQuery[]) {
+			const rec = await ask(r, qq);
+			expect(rec.bundle).toBe(truth.get(qq.queryId)?.bundle as string);
+			expect(JSON.stringify([...r.arm.store.values()].sort((a, b) => (a.id < b.id ? -1 : 1)))).toBe(truth.get(qq.queryId)?.store as string);
+		}
+		expect(r.replay.stats.restores).toBeGreaterThan(2);
+		const fresh = new KwArm(r.dir);
+		const r2 = new Replay(r.index, fresh, { runDir: r.dir, snapshotEvery: 1 });
+		await r2.start();
+		for (const qq of qs.slice(3)) {
+			await r2.advanceTo(qq.now);
+			const rec = await answerQuery(fresh, SPEC, r.index, qq, { authority: NA });
+			expect(rec.bundle).toBe(truth.get(qq.queryId)?.bundle as string);
+		}
+	});
+
+	test("resume: only with identical inputs, each query recorded exactly once, same bundles", async () => {
+		const tl = richTimeline();
+		const qs = richQueries();
+		const runsDir = ensurePrivateDir(path.join(ROOT, "runs-resume"));
+		const base = { spec: SPEC, timeline: tl, queries: qs, split: "dev", variant: "resume", runsDir, authority: NA, snapshotEvery: 2 } as const;
+		const ref = await runArm({ ...base, arm: new KwArm(ensurePrivateDir(path.join(ROOT, "ref-arm"))) });
+		const refBundles = readQueries(ref.runDir).map(r => [r.queryId, r.bundle]);
+		const runId = `resume-${crypto.randomUUID().slice(0, 8)}`;
+		const armDir = ensurePrivateDir(path.join(ROOT, "resume-arm"));
+		const first = new KwArm(armDir);
+		first.failOn.set("k6", new HsrStop("cap"));
+		await expect(runArm({ ...base, arm: first, runId })).rejects.toBeInstanceOf(HsrStop);
+		const dir = path.join(runsDir, runId);
+		expect(readQueries(dir).map(r => r.queryId)).toEqual(["k2", "k3", "k4", "k5"]);
+		expect(JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8")).status).toBe("failed");
+		fs.appendFileSync(path.join(dir, "queries.jsonl"), '{"queryId":"k6","bun'); // torn write
+		// Other inputs may not resume this run.
+		await expect(runArm({ ...base, arm: new KwArm(armDir), runId, config: { changed: true } })).rejects.toThrow(/other inputs \(armConfigSha256\)/);
+		await expect(runArm({ ...base, arm: new KwArm(armDir), runId, queries: qs.slice(1) })).rejects.toThrow(/other inputs \(queries\)/);
+		const m = await runArm({ ...base, arm: new KwArm(armDir), runId });
+		expect(m.status).toBe("ok");
+		expect(m.resumes.length).toBe(1);
+		expect(m.resumes[0]).toMatchObject({ completedQueries: 4, tornLineCut: true });
+		const recs = readQueries(dir);
+		expect(recs.map(r => r.queryId)).toEqual(["k2", "k3", "k4", "k5", "k6", "k7", "k8"]);
+		expect(m.counts.queries).toBe(7);
+		expect(recs.map(r => [r.queryId, r.bundle])).toEqual(refBundles);
 	});
 });

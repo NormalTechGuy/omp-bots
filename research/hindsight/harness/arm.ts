@@ -4,7 +4,10 @@
  * Each spec says whether the authority resolver applies (every arm except
  * `A.prod` and `C.native`) and the excerpt size (`A.x1600`: 1,600).
  *
- * Registered here: `F`, the floor arm (empty bundle).
+ * Registered here: `F`, the floor arm: strictly empty (Delta 2 item 6). It
+ * runs without the resolver, so no overlay or conflict owner can be added,
+ * and the runner renders nothing for it and fails if it ever returns a
+ * candidate.
  */
 
 import type { ArmContext, ArmFactory, MemoryArm } from "./types";
@@ -12,8 +15,10 @@ import type { ArmContext, ArmFactory, MemoryArm } from "./types";
 export interface ArmSpec {
 	id: string;
 	description: string;
-	/** Apply the authority resolver (§3.3). False only for A.prod and C.native. */
+	/** Apply the authority resolver (§3.3). False only for A.prod, C.native and F. */
 	resolver: boolean;
+	/** The floor: the bundle is always empty (byte zero, no items); any candidate is an error. */
+	strictEmpty?: boolean;
 	/** Excerpt characters for the renderer (default 400, production). */
 	excerptChars?: number;
 	/** Arm uses model calls at ingest (for the manifest and the ledger purpose). */
@@ -56,8 +61,9 @@ export class FloorArm implements MemoryArm {
 
 registerArm({
 	id: "F",
-	description: "empty bundle (floor)",
-	resolver: true,
+	description: "empty bundle (floor): no candidates, no resolver, no overlay",
+	resolver: false,
+	strictEmpty: true,
 	llmIngest: false,
 	factory: async (_ctx: ArmContext) => new FloorArm(),
 });

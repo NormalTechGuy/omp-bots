@@ -119,6 +119,15 @@ export interface RecallQuery {
 	 * applies `visibleKeys` to every arm.
 	 */
 	exclude?: { sessionId: string; since?: string };
+	/**
+	 * D1 (LongMemEval) complete-history mode (Delta 2 item 7): the supplied
+	 * history is complete, so replay and source lookup use `historyAsOf`
+	 * (after every item of the haystack) as the availability cut, while `now`
+	 * stays the question date (temporal parsing, recency, answer prompt). Only
+	 * D1 timelines may use it; the runner refuses it elsewhere.
+	 */
+	history?: "complete";
+	historyAsOf?: string;
 }
 
 export type AuthorityClass = "owner" | "record" | "inferred";
