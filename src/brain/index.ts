@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { type BrainExperiments, type Embedder, type Hit, MEMORY_KINDS, MEMORY_STATES, type SearchQuery, type Unit, type UnitDraft, type UnitSource } from "../core/types";
 import { wikiTarget } from "../library/frontmatter";
 import { queryTerms, trigramMatch, wordsMatch } from "./tokenize";
+import { parseWindow, type TemporalCandidate, temporalEntries, temporalFactor, type TimeWindow } from "./temporal";
 
 /**
  * Bump when the schema or what is indexed changes: an index with another
@@ -630,6 +631,14 @@ export class BrainIndex {
 		const vec = await this.#vectorList(q, depth, q.auto === true || ex !== undefined);
 		if (this.#closed) return [];
 		if (vec.rowids.length) lists.push({ via: "vector", rowids: vec.rowids });
+		// M3 (research): the query's time window; T-arm = in-window units as one more similarity list.
+		const temporal = ex?.temporal;
+		const nowMs = q.now === undefined ? Date.now() : Date.parse(q.now);
+		const window = temporal ? parseWindow(q.text, nowMs) : undefined;
+		if (temporal?.arm && window && vec.query) {
+			const rowids = this.#temporalList(q, vec.query, window, temporal.minCos);
+			if (rowids.length) lists.push({ via: "vector", rowids });
+		}
 
 		const fused = new Map<number, { score: number; via: Set<Via> }>();
 		for (const list of lists) {
@@ -685,6 +694,13 @@ export class BrainIndex {
 				}
 			}
 		}
+		// M3 (research): T-prox and T-rec scale every result by its mention time.
+		if (temporal && (temporal.prox || temporal.recency)) {
+			for (const r of results.values()) {
+				const when = r.row.ts === null ? Number.NaN : Date.parse(r.row.ts);
+				r.score *= temporalFactor(temporal, Number.isFinite(when) ? when : undefined, nowMs, window);
+			}
+		}
 		// One result per message: a copy ranks where its best copy ranks and is shown as the
 		// asking conversation's copy when it has one (that file is the one that stays).
 		const own = q.excludeSessionId ? `s:${q.excludeSessionId}/` : undefined;
@@ -702,6 +718,32 @@ export class BrainIndex {
 			if (own && r.row.id.startsWith(own)) first.row = r.row;
 		}
 		return out.slice(0, limit).map(r => ({ unit: this.#toUnit(r.row), score: r.score, via: VIA_ORDER.filter(v => r.via.has(v)) }));
+	}
+
+	/**
+	 * M3 T-arm: eligible units whose time (`ts`) lies in `window`, ranked by
+	 * temporalEntries (cosine ≥ `minCos` against the query vector, pool 60, 10
+	 * entry points spread over 8 time buckets).
+	 */
+	#temporalList(q: SearchQuery, query: Float32Array, window: TimeWindow, minCos?: number): number[] {
+		const model = this.#embedder?.model;
+		if (!model) return [];
+		const vectors = this.#vectorCache(model);
+		const from = new Date(window.startMs).toISOString();
+		const to = new Date(window.endMs).toISOString();
+		const rows = this.#db
+			.query<UnitRow, [string, string]>("SELECT * FROM units WHERE ts IS NOT NULL AND julianday(ts) >= julianday(?) - 1 AND julianday(ts) <= julianday(?) + 1")
+			.all(from, to);
+		const candidates: TemporalCandidate[] = [];
+		for (const row of rows) {
+			const whenMs = Date.parse(row.ts as string);
+			const v = vectors.get(row.rowid);
+			if (!v || v.length !== query.length || !Number.isFinite(whenMs) || !eligible(row, q)) continue;
+			let cos = 0;
+			for (let i = 0; i < v.length; i++) cos += (v[i] as number) * (query[i] as number);
+			candidates.push({ key: row.rowid, id: row.id, whenMs, cos });
+		}
+		return temporalEntries(candidates, window, minCos).map(c => c.key);
 	}
 
 	/**
