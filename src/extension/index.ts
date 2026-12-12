@@ -566,7 +566,7 @@ export default function ompBots(pi: ExtensionAPI) {
 		handler: async (_args, ctx) => {
 			const r = setup(ctx);
 			const sid = ctx.sessionManager.getSessionId?.() ?? "";
-			const label = r ? [r.id.agent.name, r.id.projectId].filter(Boolean).join(" · ") : "Agent";
+			const label = r ? [r.id.agent.tern?.label ?? r.id.agent.name, r.id.projectId].filter(Boolean).join(" · ") : "Agent";
 			ctx.ui.notify(`${label}: conversation ${sid.slice(0, 8)} is open`, "info");
 		},
 	});
