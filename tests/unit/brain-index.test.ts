@@ -109,6 +109,39 @@ describe("BrainIndex vectors and fusion", () => {
 		expect(ids(await first.search(q))).toEqual(ids(a));
 	});
 
+	test("a unit queued while a drain is finishing still gets its vector before embedded() resolves", async () => {
+		// The late upsert lands k microtasks after the last batch's embeddings resolve, which covers the
+		// gap between the drain's last look at its queue and its cleanup.
+		for (let k = 0; k < 12; k++) {
+			const inner = new ConceptEmbedder();
+			const gate = Promise.withResolvers<void>();
+			let called = Promise.withResolvers<void>();
+			const gated: Embedder = {
+				model: inner.model,
+				async embed(texts, role) {
+					called.resolve();
+					await gate.promise;
+					return inner.embed(texts, role);
+				},
+				close: () => inner.close(),
+			};
+			const { index, dbPath } = newIndex(gated);
+			await index.upsert([note("first", "Review the deploy pipeline")]);
+			await called.promise;
+			called = Promise.withResolvers<void>();
+			gate.resolve();
+			for (let i = 0; i < k; i++) await null;
+			await index.upsert([note("late", "Audit and critique")]);
+			await index.embedded();
+			const db = new Database(dbPath, { readonly: true });
+			try {
+				expect({ k, ...db.query<{ n: number }, []>("SELECT count(*) AS n FROM vectors").get() }).toEqual({ k, n: 2 });
+			} finally {
+				db.close();
+			}
+		}
+	});
+
 	test("an unchanged upsert does not re-embed; a text change re-embeds only that unit; a state change re-embeds nothing", async () => {
 		const emb = new ConceptEmbedder();
 		const { index } = newIndex(emb);

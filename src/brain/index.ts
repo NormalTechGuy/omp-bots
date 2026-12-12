@@ -520,8 +520,16 @@ export class BrainIndex {
 			this.#queue.delete(job.rowid);
 			this.#queue.set(job.rowid, job);
 		}
-		this.#draining ??= this.#drain().finally(() => {
+		this.#startDrain();
+	}
+
+	#startDrain(): void {
+		if (this.#draining || this.#closed || this.#queue.size === 0) return;
+		this.#draining = this.#drain().finally(() => {
 			this.#draining = undefined;
+			// Jobs queued after the drain's last look at the queue and before this cleanup found
+			// `#draining` still set and started nothing: start again for them.
+			this.#startDrain();
 		});
 	}
 
