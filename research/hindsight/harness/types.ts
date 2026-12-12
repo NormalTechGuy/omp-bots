@@ -39,7 +39,7 @@ export interface HistoryMemory {
 export interface HistoryItem {
 	/** Stable unit id (opaque for LME: "{qtok}/s{slot}/t{turn}"; production-style for private data). */
 	id: string;
-	/** Project id the item belongs to ("" or absent project is never used: library globals use their scope). */
+	/** Project id the item belongs to; "" = no project (global library notes; production keeps such units in every project). */
 	project: string;
 	kind: HistoryKind;
 	/** When the item became available to memory (its block's availability time for session items). */
@@ -71,6 +71,17 @@ export interface HistoryItem {
 		kind?: string;
 		links?: [string, string][];
 		embed?: boolean;
+		/** Production unit `ts` (library notes: front-matter updated/created, never availability). */
+		ts?: string;
+		/** Production unit project; absent = unprojected. */
+		project?: string;
+		/** Raw front-matter values as production's noteUnits gives them. */
+		state?: string;
+		memoryKind?: string;
+		scope?: string;
+		basis?: string;
+		/** Physical copies of a session entry (each its own production unit), each available from its own time. */
+		copies?: { id: string; availableAt: string; path: string }[];
 	};
 }
 
