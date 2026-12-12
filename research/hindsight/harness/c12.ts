@@ -16,16 +16,14 @@
  *      times answers every D2 auto query in auto and manual mode with C11's
  *      exclusions. The raw index results (ids, scores, via, in order, limit +
  *      4) and the rendered bundles must be identical.
- *   4. C11: the research replay's bundles against C11's harness index
- *      (`datasets/pm.c11.ts`, shown byte-identical to production's
- *      ContextService on the frozen files by package 1d). A bundle either is
- *      byte-identical or, when it holds the same items with the same multiset
- *      of fused scores in another order, counts as a history-order swap
- *      (keyword-ranked units whose bm25 values differ by the drift that index
- *      history causes: the replay indexes block by block, as production does
- *      live; C11 builds each as-of in one pass). Package 1d's own C11 result
- *      is reported beside it. Local only: cached bge-base vectors, no model
- *      call.
+ *   4. C11, byte identity (Delta 2 item 4): the research replay's rendered
+ *      bundles against C11's harness index (`datasets/pm.c11.ts`, shown
+ *      byte-identical to production's ContextService on the frozen files by
+ *      package 1d, whose result must also show 0 differences), the harness
+ *      built the same incremental way as the arm: advanced at every distinct
+ *      replay event time, as production's live index grows. Every bundle must
+ *      be byte-identical; no exception. Local only: cached bge-base vectors, no
+ *      model call.
  *
  *   bun research/hindsight/harness/c12.ts <6216bae checkout>   → P/batch1/1g/c12.json
  */
@@ -124,15 +122,22 @@ async function armVsC11(out: string, BaseIndex: IndexClass) {
 	const rows: Record<string, unknown>[] = [];
 	let identical = 0;
 	let differ = 0;
-	let historyOrder = 0;
+	let harnessSteps = 0;
 	const diffs: unknown[] = [];
 	try {
 		await replay.start();
 		await baseReplay.start();
+		// Matched incremental reference (Delta 2 item 4): the harness index is advanced at every distinct
+		// replay event time, so it indexes in the same steps as the arm, as production's live index does.
+		const eventTimes = [...new Set(index.events.map(e => e.at))].sort((a, b) => a - b);
+		let ev = 0;
 		for (const r of c11.results) {
+			const cut = Date.parse(r.asOf);
+			for (; ev < eventTimes.length && (eventTimes[ev] as number) < cut; ev++) await harness.advance(new Date((eventTimes[ev] as number) + 1).toISOString());
+			await harness.advance(r.asOf);
+			harnessSteps = ev;
 			await replay.advanceTo(r.asOf);
 			await baseReplay.advanceTo(r.asOf);
-			await harness.advance(r.asOf);
 			let same = 0;
 			let diff = 0;
 			for (const q of queries) {
@@ -167,19 +172,7 @@ async function armVsC11(out: string, BaseIndex: IndexClass) {
 					if (rec.bundle === want && !rec.error) same++;
 					else {
 						diff++;
-						// Same items and the same multiset of fused scores, only assigned in another order: a rank swap
-						// among keyword-ranked units whose bm25 values are within the drift that index history (rowids,
-						// FTS5 statistics after replaced rows) causes; production's own live index has such a history.
-						const armScore = new Map((await arm.candidates(rq, 0)).map(c => [c.ref, c.score]));
-						const hScore = new Map((await harness.index.search({ ...sq, limit: limit + 4 })).map(h => [h.unit.id, h.score]));
-						const a = rec.items.map(i => i.ref);
-						const h = hItems.slice(0, limit).map(i => i.ref);
-						const sameSet = a.length === h.length && a.every(x => h.includes(x));
-						const sorted = (m: Map<string, number>) => a.map(x => m.get(x) ?? Number.NaN).sort((p, q) => p - q).join(",");
-						const history = sameSet && !rec.error && sorted(armScore) === sorted(hScore);
-						if (history) historyOrder++;
-						const swapped = sameSet ? a.flatMap((x, i) => a.slice(i + 1).filter(y => h.indexOf(y) < h.indexOf(x)).map(y => [x, y, armScore.get(x), armScore.get(y), hScore.get(x), hScore.get(y)])) : [];
-						if (diffs.length < 20) diffs.push({ asOf: r.asOf, q: rq.queryId, error: rec.error ?? null, historyOrder: history, swapped, arm: a, harness: h, ...(diffs.length < 3 ? { armBundle: rec.bundle, harnessBundle: want } : {}) });
+						if (diffs.length < 20) diffs.push({ asOf: r.asOf, q: rq.queryId, error: rec.error ?? null, arm: rec.items.map(i => i.ref), harness: hItems.slice(0, limit).map(i => i.ref), ...(diffs.length < 3 ? { armBundle: rec.bundle, harnessBundle: want } : {}) });
 					}
 				}
 			}
@@ -194,7 +187,7 @@ async function armVsC11(out: string, BaseIndex: IndexClass) {
 		harness.index.close();
 		await embedder.close();
 	}
-	return { vsBase, vsC11: { comparisons: identical + differ, identical, differ, historyOrder, rows, diffs }, embedCache: { hits: embedder.hits, misses: embedder.misses } };
+	return { vsBase, vsC11: { comparisons: identical + differ, identical, differ, harnessSteps, rows, diffs }, embedCache: { hits: embedder.hits, misses: embedder.misses } };
 }
 
 if (import.meta.main) {
@@ -231,7 +224,7 @@ if (import.meta.main) {
 		embedCache: arm.embedCache,
 		c11Package1d: c11Result,
 		// C12 by behaviour: unit tests, the flags-off search path vs 6216bae, and the replay vs C11.
-		identical: unitOk && arm.vsBase.comparisons > 0 && arm.vsBase.differ === 0 && arm.vsC11.differ === arm.vsC11.historyOrder,
+		identical: unitOk && arm.vsBase.comparisons > 0 && arm.vsBase.differ === 0 && arm.vsC11.comparisons > 0 && arm.vsC11.differ === 0 && c11Result.comparisons > 0 && c11Result.differ === 0,
 	};
 	writePrivate(path.join(out, "c12.json"), JSON.stringify(report, null, 1));
 	const { rows: _rows, diffs: _diffs, ...vsC11 } = arm.vsC11;
