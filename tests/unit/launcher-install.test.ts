@@ -72,6 +72,25 @@ describe("install.sh --dry-run", () => {
 		expect(res.stdout).not.toContain("omp profile");
 		expect(snapshot(fx.root)).toEqual(before);
 	});
+
+	test("an agent with invalid search options is skipped, the others are set up; naming it stops before any change", () => {
+		fx = makeFixture();
+		const cfg = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+		cfg.agents.bad = { name: "Bad", profile: "bad-test", projects: {}, brain: { rerank: { maxTokens: 3 } } };
+		fs.writeFileSync(fx.config, JSON.stringify(cfg));
+		const before = snapshot(fx.root);
+		const res = install(["--dry-run", "--no-tern", "--no-broker"]);
+		expect(res.status).toBe(0);
+		expect(res.stderr).toContain("agent 'bad': brain.rerank.maxTokens must be a whole number from 16 to 8192, not 3");
+		expect(res.stderr).toContain("agent 'bad' skipped until its search options are fixed");
+		expect(res.stdout).toContain("agent 'pm': omp profile 'pm-test'");
+		expect(res.stdout).not.toContain("omp profile 'bad-test'");
+		const named = install(["--dry-run", "--agent", "bad"]);
+		expect(named.status).toBe(1);
+		expect(named.stderr).toContain("agent 'bad' has invalid search options");
+		expect(named.stdout).not.toContain("application files");
+		expect(snapshot(fx.root)).toEqual(before);
+	});
 });
 
 test("the shell scripts parse", () => {

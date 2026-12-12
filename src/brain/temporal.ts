@@ -72,17 +72,19 @@ function toWall(ms: number, utcOffsetMinutes?: number): number {
 	return ms + (utcOffsetMinutes ?? -new Date(ms).getTimezoneOffset()) * 60_000;
 }
 
-const BARE_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+/** A date, optionally with a time of day, and no zone: its fields are local wall time as written. */
+const LOCAL_TIME = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3})\d*)?)?)?$/;
 
 /**
  * A unit's time (`ts`) in wall ms: a bare date is that local calendar day
- * (its midnight); a time with a zone is converted with the offset at that
- * instant (`utcOffsetMinutes` fixed, or this host's zone); a time without a
- * zone already is local. Undefined when it does not parse.
+ * (its midnight) and a date-time without a zone is that local time, both
+ * read field by field; a time with a zone is converted with the offset at
+ * that instant (`utcOffsetMinutes` fixed, or this host's zone). Undefined
+ * when it does not parse.
  */
 export function wallTime(ts: string, utcOffsetMinutes?: number): number | undefined {
-	const d = BARE_DATE.exec(ts);
-	if (d) return Date.UTC(Number(d[1]), Number(d[2]) - 1, Number(d[3]));
+	const m = LOCAL_TIME.exec(ts);
+	if (m) return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4] ?? 0), Number(m[5] ?? 0), Number(m[6] ?? 0), Number((m[7] ?? "0").padEnd(3, "0")));
 	const ms = Date.parse(ts);
 	return Number.isFinite(ms) ? toWall(ms, utcOffsetMinutes) : undefined;
 }
@@ -115,8 +117,9 @@ const CALENDAR_WORDS = /\b(today|tonight|yesterday|tomorrow|morning|afternoon|ev
 const SUB_DAY = /\b(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours)\b/;
 /** Numbers with a slash and no year read like fractions or ratios ("3/5 tests"), not dates. */
 const SLASH_PAIR = /^\d{1,2}\/\d{1,2}$/;
-/** A weekday said to be ahead ("next Monday", "this Friday", "coming Tuesday"). */
-const AHEAD = /\b(next|coming|upcoming|this)\b/;
+/** Words that put a weekday ahead, in the match or just before it ("next Monday", "this coming Friday", "upcoming Tuesday"). */
+const FUTURE = /\b(next|coming|upcoming|following)\b/;
+const FUTURE_BEFORE = /\b(next|coming|upcoming|following)\s+(the\s+)?$/;
 
 /**
  * The calendar window `text` restricts its events to, or undefined when it
@@ -238,9 +241,10 @@ function resultSpan(r: Chrono.ParsedResult, text: string, today: number): { span
 		return { span: { from: Math.min(a, b), to: Math.max(a, b) }, noYear: !known("year") };
 	}
 	if (known("weekday") && !known("day")) {
-		// A weekday alone: one said to be ahead ("next Monday") is no past period; a bare one is the latest such day.
+		// A weekday alone: one said to be ahead ("next Monday", "coming Tuesday", "this Friday" still to come) is no
+		// past period; a bare one is the latest such day.
 		let d = dateOf(c);
-		if (d > today && AHEAD.test(t)) return undefined;
+		if (FUTURE.test(t) || FUTURE_BEFORE.test(before) || (d > today && /\bthis\b/.test(t))) return undefined;
 		while (d > today) d -= 7 * DAY_MS;
 		return { span: { from: d, to: d } };
 	}

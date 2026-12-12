@@ -76,27 +76,38 @@ const RERANK_LIMITS: Record<Exclude<keyof RerankSettings, "modelDir">, [number, 
 	maxTokens: [16, 8_192, true],
 };
 
-/** Check the search options of an agent's `brain` block; throws ConfigError naming the bad value. */
-function checkBrain(brain: unknown, where: string): void {
-	if (brain === undefined) return;
-	if (!brain || typeof brain !== "object" || Array.isArray(brain)) throw new ConfigError(`${where}.brain must be an object`);
+/**
+ * What is wrong with the search options of one agent's `brain` block (the
+ * block itself, `temporal` and `rerank`), each as `brain.<key> …`; empty when
+ * they are usable. Checked for the agent a session resolves to (resolveIdentity),
+ * so one agent's bad value never stops another; install.sh and `omp-bots doctor`
+ * run the same check (scripts/check-config.ts).
+ */
+export function brainProblems(brain: unknown): string[] {
+	if (brain === undefined) return [];
+	if (!brain || typeof brain !== "object" || Array.isArray(brain)) return [`brain must be an object, not ${JSON.stringify(brain)}`];
+	const out: string[] = [];
 	const b = brain as Record<string, unknown>;
-	if (b.temporal !== undefined && typeof b.temporal !== "boolean") throw new ConfigError(`${where}.brain.temporal must be true or false, not ${JSON.stringify(b.temporal)}`);
+	if (b.temporal !== undefined && typeof b.temporal !== "boolean") out.push(`brain.temporal must be true or false, not ${JSON.stringify(b.temporal)}`);
 	const r = b.rerank;
-	if (r === undefined || typeof r === "boolean") return;
-	if (!r || typeof r !== "object" || Array.isArray(r)) throw new ConfigError(`${where}.brain.rerank must be true, false or an object of settings, not ${JSON.stringify(r)}`);
+	if (r === undefined || typeof r === "boolean") return out;
+	if (!r || typeof r !== "object" || Array.isArray(r)) return [...out, `brain.rerank must be true, false or an object of settings, not ${JSON.stringify(r)}`];
 	for (const [k, v] of Object.entries(r)) {
 		if (k === "modelDir") {
-			if (typeof v !== "string" || !v.trim()) throw new ConfigError(`${where}.brain.rerank.modelDir must be a directory path`);
+			if (typeof v !== "string" || !v.trim()) out.push("brain.rerank.modelDir must be a directory path");
 			continue;
 		}
 		const lim = RERANK_LIMITS[k as keyof typeof RERANK_LIMITS];
-		if (!lim) throw new ConfigError(`${where}.brain.rerank has an unknown setting "${k}" (known: modelDir, ${Object.keys(RERANK_LIMITS).join(", ")})`);
+		if (!lim) {
+			out.push(`brain.rerank has an unknown setting "${k}" (known: modelDir, ${Object.keys(RERANK_LIMITS).join(", ")})`);
+			continue;
+		}
 		const [least, most, whole] = lim;
 		if (typeof v !== "number" || !Number.isFinite(v) || v < least || v > most || (whole && !Number.isInteger(v))) {
-			throw new ConfigError(`${where}.brain.rerank.${k} must be ${whole ? "a whole number" : "a number"} from ${least} to ${most}, not ${JSON.stringify(v)}`);
+			out.push(`brain.rerank.${k} must be ${whole ? "a whole number" : "a number"} from ${least} to ${most}, not ${JSON.stringify(v)}`);
 		}
 	}
+	return out;
 }
 
 export function parseConfig(text: string, source = "config"): BotsConfig {
@@ -118,7 +129,6 @@ export function parseConfig(text: string, source = "config"): BotsConfig {
 			if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(pid)) throw new ConfigError(`${source}: project id "${pid}" is not a safe name`);
 			if (!p || typeof p.path !== "string") throw new ConfigError(`${source}: project "${pid}" of "${id}" needs a path`);
 		}
-		checkBrain(agent.brain, `${source}: agent "${id}"`);
 	}
 	cfg.version = 1;
 	return cfg;
@@ -161,7 +171,9 @@ export interface ResolveOptions {
  * launcher's environment first (OMP_BOTS_AGENT / OMP_BOTS_PROJECT), else the
  * agent whose profile this process runs under and the project whose path
  * contains the working directory. Returns undefined for sessions that are not
- * a configured agent (the extension then stays inert).
+ * a configured agent (the extension then stays inert). Throws ConfigError when
+ * the resolved agent's search options are invalid (brainProblems); other agents'
+ * settings are not looked at, so they keep working.
  */
 export function resolveIdentity(opts: ResolveOptions): Identity | undefined {
 	const env = opts.env ?? process.env;
@@ -172,6 +184,8 @@ export function resolveIdentity(opts: ResolveOptions): Identity | undefined {
 		Object.keys(agents).find(id => (agents[id]?.profile ?? id) === opts.profile);
 	if (!agentId) return undefined;
 	const agent = agents[agentId] as AgentConfig;
+	const problems = brainProblems(agent.brain);
+	if (problems.length) throw new ConfigError(`agent "${agentId}": ${problems.join("; ")}; omp-bots is off for this agent until the config is fixed`);
 	const profile = agent.profile ?? agentId;
 	const here = realOrResolved(opts.cwd);
 	let projectId = env.OMP_BOTS_PROJECT && agent.projects[env.OMP_BOTS_PROJECT] ? env.OMP_BOTS_PROJECT : undefined;

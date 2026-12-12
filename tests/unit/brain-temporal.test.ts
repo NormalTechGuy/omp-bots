@@ -58,6 +58,10 @@ describe("windows named in a query", () => {
 	test("weekdays: one said to be ahead is no period; a bare one is the latest such day, never a year back", () => {
 		expect(w("What is planned for next Monday?")).toBeUndefined();
 		expect(w("What happens this Friday?")).toBeUndefined();
+		expect(w("What is due coming Tuesday?")).toBeUndefined();
+		expect(w("What ships upcoming Friday?")).toBeUndefined();
+		expect(w("What is planned for this coming Friday?")).toBeUndefined();
+		expect(w("Who presents the following Monday?")).toBeUndefined();
 		expect(w("What did we ship on Friday?")).toEqual(["2025-06-06", "2025-06-06"]);
 		expect(w("What did we ship last Friday?")).toEqual(["2025-06-06", "2025-06-06"]);
 		expect(w("Who did I call on Monday?")).toEqual(["2025-06-09", "2025-06-09"]);
@@ -122,6 +126,9 @@ describe("local calendar days in the host's zone (America/New_York)", () => {
 		expect(inside(w, "2025-02-01T04:30:00Z")).toBe(true); // January 31, 23:30 EST
 		expect(inside(w, "2025-02-01T05:30:00Z")).toBe(false); // February 1, 00:30 EST
 		expect(inside(w, "2025-01-15 09:00")).toBe(true); // written without a zone: already local
+		// With a fixed offset too: fields without a zone are taken as written (2025-06-11 00:10 local).
+		expect(wallTime("2025-06-11T00:10:00", -420)).toBe(Date.UTC(2025, 5, 11, 0, 10));
+		expect(wallTime("2025-06-11T07:10:00Z", -420)).toBe(Date.UTC(2025, 5, 11, 0, 10));
 	});
 	test("the index finds yesterday's day-dated note, not today's", async () => {
 		const q = "What did I write yesterday?";

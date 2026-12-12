@@ -232,15 +232,18 @@ doctor)
 	else bad "library folder missing: $library_dir"; fi
 	index="$library_root/.omp-bots/$agent.sqlite"
 	if [ -f "$index" ]; then info "brain index $index"; else info "brain index not built yet ($index; the agent builds it on start)"; fi
-	# Search options: on only for literal true (rerank: or an object of settings), as in the extension.
-	ttype=$(cfg '.agents[$a].brain.temporal | type')
+	# Search options, checked with the extension's own rules (scripts/check-config.ts): an agent with an
+	# invalid value has omp-bots off, so none of its options is reported usable.
+	if command -v bun >/dev/null 2>&1; then bun_run=(bun); else bun_run=(env BUN_BE_BUN=1 "$OMP_BIN"); fi
+	optprob=$(BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 "${bun_run[@]}" "$SHARE/scripts/check-config.ts" "$CONFIG" --agent "$agent" 2>&1) || optprob=$(printf '%s\tconfig: %s' "$agent" "$optprob")
+	if [ -n "$optprob" ]; then
+		while IFS=$'\t' read -r _ msg; do bad "$msg; omp-bots is off for agent $agent until it is fixed"; done <<<"$optprob"
+	fi
 	rtype=$(cfg '.agents[$a].brain.rerank | type')
-	case "$ttype" in null|boolean) ;; *) bad "brain.temporal must be true or false (it is a $ttype); omp-bots refuses this config" ;; esac
-	case "$rtype" in null|boolean|object) ;; *) bad "brain.rerank must be true, false or an object (it is a $rtype); omp-bots refuses this config" ;; esac
-	if [ "$(cfg '.agents[$a].brain.temporal == true')" = true ]; then
+	if [ -z "$optprob" ] && [ "$(cfg '.agents[$a].brain.temporal == true')" = true ]; then
 		if [ -d "$SHARE/node_modules/chrono-node" ]; then ok "time-aware search on"; else bad "time-aware search is on but chrono-node is missing in $SHARE/node_modules (run install.sh)"; fi
 	fi
-	if [ "$rtype" = object ] || [ "$(cfg '.agents[$a].brain.rerank == true')" = true ]; then
+	if [ -z "$optprob" ] && { [ "$rtype" = object ] || [ "$(cfg '.agents[$a].brain.rerank == true')" = true ]; }; then
 		custom=$(cfg '.agents[$a].brain.rerank | if type == "object" then (.modelDir // "") else "" end')
 		model=$(expand "${custom:-$SHARE/models/hs-rerank-1}")
 		problems=()

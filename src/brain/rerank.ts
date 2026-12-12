@@ -61,12 +61,13 @@ export async function scoreOrFallback(
 	}
 	scored = docs.length;
 	const timeoutMs = cold ? rr.coldTimeoutMs : rr.timeoutMs;
-	// The reranker is called first, so its own deadline (same length, set synchronously) fires
-	// before this backstop and has stopped its work by the time the search moves on.
-	const scoring = rr.reranker.score(query, docs, timeoutMs);
-	const { promise: timeout, resolve } = Promise.withResolvers<"timeout">();
-	const timer = setTimeout(() => resolve("timeout"), timeoutMs);
+	let timer: Timer | undefined;
 	try {
+		// The reranker is called first (inside the try: a synchronous throw falls back too), so its own
+		// deadline (same length, set synchronously) fires before this backstop and has stopped its work.
+		const scoring = rr.reranker.score(query, docs, timeoutMs);
+		const { promise: timeout, resolve } = Promise.withResolvers<"timeout">();
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
 		const got = await Promise.race([scoring, timeout]);
 		if (got === "timeout") {
 			done({ fallback: "timeout" });
@@ -336,7 +337,7 @@ export class WorkerReranker implements Reranker {
 		};
 		const timer = setTimeout(() => {
 			proc.fail(new Error(`reranker worker not ready after ${this.#o.startMs ?? DEFAULT_START_MS} ms`), true);
-			child.kill();
+			terminate(child);
 		}, this.#o.startMs ?? DEFAULT_START_MS);
 		void (async () => {
 			let buf = "";
@@ -393,7 +394,7 @@ export class WorkerReranker implements Reranker {
 				? undefined
 				: setTimeout(() => {
 						p.fail(new RerankTimeout(`reranker gave no answer within ${timeoutMs} ms; its worker was stopped`), true);
-						p.child.kill();
+						terminate(p.child);
 					}, timeoutMs);
 		try {
 			await p.ready;
@@ -414,7 +415,18 @@ export class WorkerReranker implements Reranker {
 		if (!p) return;
 		p.fail(new Error("reranker closed"), false);
 		p.child.stdin.end();
-		p.child.kill();
+		terminate(p.child);
 		await p.child.exited;
 	}
+}
+
+/** How long a worker gets to exit after SIGTERM before SIGKILL. */
+const TERM_GRACE_MS = 500;
+
+/** Stop a worker: SIGTERM, then SIGKILL if it is still there after TERM_GRACE_MS (it may ignore SIGTERM). */
+function terminate(child: Subprocess<"pipe", "pipe", "ignore">): void {
+	child.kill();
+	setTimeout(() => {
+		if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+	}, TERM_GRACE_MS).unref();
 }

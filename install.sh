@@ -114,6 +114,22 @@ add_missing_settings() {
 
 [ $dry = 1 ] && say "dry run: nothing below is changed"
 
+# The agents' search options are checked first, with the extension's own rules (scripts/check-config.ts),
+# before anything is changed: an agent with an invalid value is not set up (omp-bots stays off for it), the
+# others are. Bun's own, or omp's (a Bun binary) when bun is not on PATH.
+if command -v bun >/dev/null 2>&1; then bun_cmd=(bun); else bun_cmd=(env BUN_BE_BUN=1 omp); fi
+check_config=$CONFIG
+[ -f "$CONFIG" ] || check_config=$REPO/config.example.json
+# (No transpiler cache: the check must not write anything, also under --dry-run.)
+problems=$(BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 "${bun_cmd[@]}" "$REPO/scripts/check-config.ts" "$check_config") || { echo "$check_config is not a valid omp-bots config (see above)" >&2; exit 1; }
+declare -A bad_agent=()
+if [ -n "$problems" ]; then
+	while IFS=$'\t' read -r a msg; do warn "agent '$a': $msg"; bad_agent[$a]=1; done <<<"$problems"
+fi
+for a in "${only[@]}"; do
+	[ -z "${bad_agent[$a]:-}" ] || { echo "agent '$a' has invalid search options (above); fix them in $check_config and run install.sh again" >&2; exit 1; }
+done
+
 say "application files -> $SHARE"
 act mkdir -p "$SHARE"
 act rsync -a --delete --exclude .git --exclude /tests --exclude /docs --exclude node_modules --exclude /models "$REPO/" "$SHARE/"
@@ -131,12 +147,6 @@ if [ ! -f "$CONFIG" ]; then
 fi
 jq -e '.agents | type == "object"' "$plan_config" >/dev/null 2>&1 || { echo "$plan_config is not valid JSON with an \"agents\" object" >&2; exit 1; }
 
-# Search options: only literal true (or, for rerank, an object of settings) turns one on, as in the
-# extension, which refuses any other value; stop here rather than set up agents for a config it rejects.
-bad=$(jq -r '.agents | to_entries[] | .key as $a | (.value.brain // {}) |
-	(if has("temporal") and (.temporal | type) != "boolean" then "agent \($a): brain.temporal must be true or false" else empty end),
-	(if has("rerank") and ((.rerank | type) as $t | $t != "boolean" and $t != "object") then "agent \($a): brain.rerank must be true, false or an object" else empty end)' "$plan_config" 2>/dev/null || true)
-if [ -n "$bad" ]; then printf '%s\n' "$bad" | sed "s|^|$plan_config: |" >&2; echo "fix these values and run install.sh again" >&2; exit 1; fi
 # The reranker's runtime is needed when an agent turns it on; the managed model only when one of
 # them uses the default model directory (no modelDir of its own), or with --reranker.
 with_model=$with_reranker
@@ -145,7 +155,6 @@ if [ $with_model = 1 ] || jq -e '[.agents[] | .brain.rerank // false | (type == 
 
 # Dependencies of the installed copy: chrono-node (time-aware search) always; the ONNX runtime and
 # tokenizer only with the reranker. Bun's own, or omp's (a Bun binary) when bun is not on PATH.
-if command -v bun >/dev/null 2>&1; then bun_cmd=(bun); else bun_cmd=(env BUN_BE_BUN=1 omp); fi
 deps=(install --cwd "$SHARE" --production --frozen-lockfile --silent)
 if [ $with_reranker = 1 ]; then say "dependencies (with the reranker's ONNX runtime)"; else say "dependencies"; deps+=(--omit optional); fi
 act "${bun_cmd[@]}" "${deps[@]}" || warn "could not install the dependencies in $SHARE; time-aware search and the reranker stay off until they are"
@@ -154,7 +163,14 @@ if [ $with_model = 1 ]; then
 	act bash "$SHARE/scripts/fetch-reranker.sh" "$SHARE/models/hs-rerank-1" || warn "could not fetch and verify the reranker model; brain_search runs without it"
 fi
 
-if [ ${#only[@]} -eq 0 ]; then mapfile -t only < <(jq -r '.agents | keys[]' "$plan_config"); fi
+if [ ${#only[@]} -eq 0 ]; then
+	mapfile -t only < <(jq -r '.agents | keys[]' "$plan_config")
+	kept=()
+	for a in "${only[@]}"; do
+		if [ -n "${bad_agent[$a]:-}" ]; then warn "agent '$a' skipped until its search options are fixed"; else kept+=("$a"); fi
+	done
+	only=("${kept[@]}")
+fi
 for agent in "${only[@]}"; do
 	[ "$(jq -r --arg a "$agent" '.agents[$a] != null' "$plan_config")" = true ] || { echo "agent '$agent' is not in $plan_config" >&2; exit 1; }
 done

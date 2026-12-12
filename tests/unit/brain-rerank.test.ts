@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { BrainIndex, type IndexRerank, type SearchSource } from "../../src/brain/index";
 import { modelProblems, RerankTimeout, scoreOrFallback, VERIFIED_MARK, WorkerReranker } from "../../src/brain/rerank";
 import { ContextService } from "../../src/brain/service";
-import { brainSettings, ConfigError, parseConfig } from "../../src/core/config";
+import { brainProblems, brainSettings, ConfigError, parseConfig, resolveIdentity } from "../../src/core/config";
 import { DEFAULT_RERANK, type RerankEvent, type Reranker, type SearchQuery, type Unit, type UnitDraft } from "../../src/core/types";
 import { ConceptEmbedder, DirLibrary, removeTempDirs, tempDir } from "./brain-fixtures";
 
@@ -167,7 +167,6 @@ describe("reranked manual search", () => {
 
 describe("settings", () => {
 	const env = { HOME: "/home/u", XDG_DATA_HOME: "/data" };
-	const config = (brain: unknown) => JSON.stringify({ agents: { pm: { name: "PM", projects: {}, brain } } });
 	test("both features are off unless the agent turns them on", () => {
 		expect(brainSettings(undefined, env)).toMatchObject({ rerank: false, temporal: false });
 		expect(brainSettings({ rerank: false, temporal: false }, env)).toMatchObject({ rerank: false, temporal: false });
@@ -179,24 +178,41 @@ describe("settings", () => {
 		});
 		expect(brainSettings({ rerank: { candidates: 30, modelDir: "~/m" } }, env).rerank).toEqual({ ...DEFAULT_RERANK, candidates: 30, modelDir: "/home/u/m" });
 	});
-	test("only true (or a settings object) turns an option on; other values and bad limits are refused by name", () => {
-		expect(parseConfig(config({ temporal: true, rerank: { candidates: 30, idleMinutes: 0.5 } })).agents.pm?.brain).toEqual({ temporal: true, rerank: { candidates: 30, idleMinutes: 0.5 } });
-		expect(parseConfig(config({ temporal: false, rerank: false })).agents.pm?.brain).toEqual({ temporal: false, rerank: false });
+	test("only true (or a settings object) turns an option on; other values and bad limits are reported by name", () => {
+		expect(brainProblems({ temporal: true, rerank: { candidates: 30, idleMinutes: 0.5 } })).toEqual([]);
+		expect(brainProblems({ temporal: false, rerank: false })).toEqual([]);
+		expect(brainProblems(undefined)).toEqual([]);
 		const refused: [unknown, string][] = [
 			[{ temporal: "false" }, 'brain.temporal must be true or false, not "false"'],
 			[{ rerank: "true" }, 'brain.rerank must be true, false or an object of settings, not "true"'],
+			[{ rerank: null }, "brain.rerank must be true, false or an object of settings, not null"],
 			[{ rerank: 1 }, "brain.rerank must be true, false or an object of settings, not 1"],
 			[{ rerank: { candidates: 0 } }, "brain.rerank.candidates must be a whole number from 1 to 100, not 0"],
 			[{ rerank: { timeoutMs: 2.5 } }, "brain.rerank.timeoutMs must be a whole number from 100 to 60000, not 2.5"],
 			[{ rerank: { maxTokens: "512" } }, 'brain.rerank.maxTokens must be a whole number from 16 to 8192, not "512"'],
 			[{ rerank: { modelDir: "" } }, "brain.rerank.modelDir must be a directory path"],
 			[{ rerank: { candidate: 20 } }, 'brain.rerank has an unknown setting "candidate"'],
-			["on", "brain must be an object"],
+			["on", 'brain must be an object, not "on"'],
 		];
-		for (const [brain, message] of refused) {
-			expect(() => parseConfig(config(brain), "cfg")).toThrow(ConfigError);
-			expect(() => parseConfig(config(brain), "cfg")).toThrow(message);
+		for (const [brain, message] of refused) expect(brainProblems(brain).join("\n")).toContain(message);
+	});
+	test("one agent's invalid search options turn omp-bots off for that agent only", () => {
+		for (const brain of [{ temporal: "false" }, { rerank: { maxTokens: 3 } }, { rerank: null }]) {
+			const config = parseConfig(JSON.stringify({ agents: { good: { name: "Good" }, bad: { name: "Bad", brain } } }));
+			const resolve = (agent: string) => resolveIdentity({ config, cwd: "/demo", env: { HOME: "/demo", OMP_BOTS_AGENT: agent } });
+			expect(resolve("good")?.agentId).toBe("good");
+			expect(() => resolve("bad")).toThrow(ConfigError);
+			expect(() => resolve("bad")).toThrow('agent "bad": brain.');
 		}
+	});
+	test("scripts/check-config.ts lists each bad agent's problems, and only those", () => {
+		const file = path.join(tempDir("check-config"), "config.json");
+		fs.writeFileSync(file, JSON.stringify({ agents: { good: { name: "Good", brain: { temporal: true } }, bad: { name: "Bad", brain: { rerank: { maxTokens: 3 } } } } }));
+		const run = (...args: string[]) => Bun.spawnSync([process.execPath, path.join(import.meta.dir, "../../scripts/check-config.ts"), file, ...args], { stdout: "pipe" });
+		const all = run();
+		expect(all.exitCode).toBe(0);
+		expect(all.stdout.toString()).toBe("bad\tbrain.rerank.maxTokens must be a whole number from 16 to 8192, not 3\n");
+		expect(run("--agent", "good").stdout.toString()).toBe("");
 	});
 	test("the model can be used only with every file, and the managed one only once verified", () => {
 		const dir = tempDir("rerank-model");
@@ -311,6 +327,31 @@ for await (const c of Bun.stdin.stream()) {
 		expect(w.starts).toBe(1);
 		expect(w.pid).toBeUndefined();
 		await w.close();
+	});
+
+	test("a stalled worker that ignores SIGTERM is killed after the grace period", async () => {
+		const stubborn = [process.execPath, "-e", 'process.on("SIGTERM",()=>{});console.log(JSON.stringify({ready:true}));setInterval(()=>{},1000)'];
+		const w = new WorkerReranker({ cmd: stubborn, model: "stubborn" });
+		const call = w.score("q", ["a"], 1_000);
+		const exited = w.exited;
+		await expect(call).rejects.toBeInstanceOf(RerankTimeout);
+		const t0 = performance.now();
+		await exited;
+		expect(performance.now() - t0).toBeLessThan(2_000);
+		await w.close();
+	});
+
+	test("a reranker that throws synchronously falls back like any other failure", async () => {
+		const events: RerankEvent[] = [];
+		const throwing: Reranker = {
+			model: "sync",
+			score: () => {
+				throw new Error("sync failure");
+			},
+			close: async () => {},
+		};
+		expect(await scoreOrFallback({ reranker: throwing, timeoutMs: 100, coldTimeoutMs: 100, onEvent: e => events.push(e) }, "q", async () => ["d"])).toBeUndefined();
+		expect(events.map(e => [e.fallback, e.error])).toEqual([["error", "sync failure"]]);
 	});
 
 	test("a worker still loading at the deadline is stopped before any request is sent to it", async () => {
