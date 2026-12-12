@@ -187,16 +187,20 @@ export class OnnxReranker implements Reranker {
 		const { ort, session, tok, pad } = await this.#load();
 		const bs = Math.max(1, this.#o.batch ?? 16);
 		const types = session.inputNames.includes("token_type_ids");
-		const out: number[] = [];
-		for (let i = 0; i < docs.length; i += bs) {
-			const encs = await Promise.all(docs.slice(i, i + bs).map(d => tok.encode(query, d)));
-			const rows = encs.map(e => e.getIds());
+		const encs = await Promise.all(docs.map(d => tok.encode(query, d)));
+		const all = encs.map(e => e.getIds());
+		// Batches of similar length (less padding); scores go back to input order.
+		const order = all.map((_, i) => i).sort((a, b) => (all[a] as number[]).length - (all[b] as number[]).length || a - b);
+		const out = new Array<number>(docs.length);
+		for (let i = 0; i < order.length; i += bs) {
+			const idx = order.slice(i, i + bs);
+			const rows = idx.map(j => all[j] as number[]);
 			const L = Math.max(...rows.map(r => r.length));
 			const ids = new BigInt64Array(rows.length * L).fill(BigInt(pad));
 			const mask = new BigInt64Array(rows.length * L);
 			const tt = types ? new BigInt64Array(rows.length * L) : undefined;
 			rows.forEach((row, r) => {
-				const typeIds = tt ? (encs[r] as Encoding).getTypeIds() : undefined;
+				const typeIds = tt ? (encs[idx[r] as number] as Encoding).getTypeIds() : undefined;
 				row.forEach((v, c) => {
 					ids[r * L + c] = BigInt(v);
 					mask[r * L + c] = 1n;
@@ -213,7 +217,7 @@ export class OnnxReranker implements Reranker {
 			if (!logits) throw new Error("reranker produced no output");
 			// One logit per pair; the only sigmoid applied to these scores.
 			const per = logits.data.length / rows.length;
-			for (let r = 0; r < rows.length; r++) out.push(sigmoid(logits.data[r * per] as number));
+			idx.forEach((j, r) => (out[j] = sigmoid(logits.data[r * per] as number)));
 		}
 		return out;
 	}
@@ -351,23 +355,32 @@ export class WorkerReranker implements Reranker {
 export class FallbackReranker implements Reranker {
 	readonly model: string;
 	readonly #chain: readonly Reranker[];
+	readonly #retryMs: number;
+	/** Per member: time of its last failure; a failed member is skipped for `retryMs` (a dead GPU worker is not restarted per query). */
+	readonly #failedAt: number[];
 	/** Index of the reranker that answered the last call. */
 	last = -1;
 
-	constructor(chain: readonly Reranker[]) {
+	constructor(chain: readonly Reranker[], opts: { retryMs?: number } = {}) {
 		if (chain.length === 0) throw new Error("FallbackReranker needs at least one reranker");
 		this.#chain = chain;
+		this.#retryMs = opts.retryMs ?? 10 * 60_000;
+		this.#failedAt = chain.map(() => Number.NEGATIVE_INFINITY);
 		this.model = chain.map(r => r.model).join(" > ");
 	}
 
 	async score(query: string, docs: string[]): Promise<number[]> {
 		let lastErr: unknown;
+		const now = Date.now();
 		for (let i = 0; i < this.#chain.length; i++) {
+			// The last member is always tried: skipping it would only turn a slow answer into none.
+			if (i < this.#chain.length - 1 && now - (this.#failedAt[i] as number) < this.#retryMs) continue;
 			try {
 				const s = await (this.#chain[i] as Reranker).score(query, docs);
 				this.last = i;
 				return s;
 			} catch (err) {
+				this.#failedAt[i] = Date.now();
 				lastErr = err;
 			}
 		}

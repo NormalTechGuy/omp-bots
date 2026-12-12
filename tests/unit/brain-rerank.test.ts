@@ -253,6 +253,9 @@ for await (const c of Bun.stdin.stream()) {
 		const chain = new FallbackReranker([broken, new TagReranker()]);
 		expect(await chain.score("q", ["x p4"])).toEqual([0.4]);
 		expect(chain.last).toBe(1);
+		// The failed worker is not started again for every query.
+		expect(await chain.score("q", ["y p2"])).toEqual([0.2]);
+		expect(broken.starts).toBe(1);
 		await broken.close();
 	});
 
