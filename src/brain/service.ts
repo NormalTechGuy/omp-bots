@@ -547,7 +547,7 @@ function shorten(text: string, maxChars: number): string {
 	return `${base.slice(0, sp > limit / 2 ? sp : limit).trimEnd()}…`;
 }
 
-function label(item: BundleItem): string {
+export function label(item: BundleItem): string {
 	const parts: string[] = [item.type];
 	if (item.memory) parts.push(item.memory.kind, item.memory.state, item.memory.scope);
 	else {
@@ -572,7 +572,7 @@ function render(items: readonly BundleItem[]): string {
  * the rest tried again. Loops are bounded by the item count and log2 of the
  * longest excerpt. Input items are not modified.
  */
-function fitBudget(items: readonly BundleItem[], budgetBytes: number): BundleItem[] {
+export function fitBudget(items: readonly BundleItem[], budgetBytes: number): BundleItem[] {
 	const fits = (list: readonly BundleItem[]) => Buffer.byteLength(render(list), "utf8") <= budgetBytes;
 	const capped = (list: readonly BundleItem[], cap: number) => list.map(i => ({ ...i, excerpt: shorten(i.excerpt, cap) }));
 	for (let n = items.length; n > 0; n--) {

@@ -161,7 +161,13 @@ export interface SettleResult {
 export interface MemoryArm {
 	id: string;
 	config: Record<string, unknown>;
-	ingest(items: HistoryItem[], removed?: string[]): Promise<void>;
+	/**
+	 * Items (new ids or new versions) and removed ids, in availability order.
+	 * `asOf` = the replay watermark: every event before it has been delivered.
+	 * An item is delivered again (same version) when one of its `unit.copies`
+	 * becomes available; arms that index copies add those with availableAt ≤ asOf.
+	 */
+	ingest(items: HistoryItem[], removed?: string[], asOf?: string): Promise<void>;
 	/** Fail closed: anything failed or pending stops the run. */
 	settle(): Promise<SettleResult>;
 	/** Ranked candidates before the resolver; `overfetchRound` 0, 1, 2 asks for progressively more. */
