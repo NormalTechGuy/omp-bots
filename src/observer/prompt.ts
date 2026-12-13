@@ -99,7 +99,7 @@ Rules:
 - Observations: the meaningful events of the span, oldest first, each with a priority: "high" for decisions, owner instructions, blockers and failures; "medium" for progress and findings; "low" for routine activity.
 - Threads: return the COMPLETE updated list of threads. Carry over every thread of the current open threads note unchanged unless the conversation changed it; add new ones; mark finished ones "done" (they are then removed from the list after being logged once). Status is one of "open", "waiting-on-owner", "blocked", "done". "next" is the next concrete step.
 - Active work: return the COMPLETE updated list of work in flight: each issue, merge request or task the agent or one of its workers is working on now. Carry over every item of the current active work note unless the conversation changed it; mark items that finished or were dropped "done". For each item: "item" is the issue or merge request reference and a few words; "worker" is the worker's name or session id handling it; "checkout" is the checkout path or branch it works in; "sha" is the last commit SHA seen for it; "evidence" lists paths or URLs of logs, reports, screenshots or pipelines that show its state; "next" is the next gate, what must happen before it moves on. Copy names, ids, paths, SHAs and URLs exactly as they appear; leave a field out rather than guess one. This list is what the agent reads to pick its work back up after older output is trimmed from its view.
-- Git facts: the "Git facts" section, when present, was produced by a program that looked up every SHA of the current active work note in the project's git repository (and, for a SHA the repository lacks, in the worker checkout the item names) just before this call. It is authoritative over the labels in the note and over your own labels: when it shows that a SHA is on another branch than the note says, that "origin/<branch>" points elsewhere, or where a SHA was or was not found, correct that item's "sha" field so each SHA carries only what the facts show (for example "199af37 (origin/ops/60-x head as of the last fetch)", "a32972d (on no branch)", "c8522a61 (only in the worker checkout)") and drop the contradicted label. A commit only the worker's checkout has is normal work in progress, not a problem. Its "origin/" refs are as of the last fetch it names: a push the conversation reports after that time can be newer; then write "pushed per conversation, after the last fetch". Never copy the Git facts section itself into any field.
+- Git facts: the "Git facts" section, when present, was produced by a program that looked up every SHA of the current active work note in the project's git clone (and, for a SHA the clone lacks, in the worker checkout the item names) just before this call, without fetching. "origin/<branch>" in it is the clone's local tracking ref as observed at check time, not what the server has now. It is authoritative over the labels in the note and over your own labels. Keep these claims apart: "the remote tip" or "MR head" (origin/<branch> points at it), "pushed" (origin/<branch> contains it, possibly with newer commits on top), "unpushed" (origin/<branch> does not contain it) and plain "local". Where the facts contradict a label, correct that item's "sha" field so each SHA carries only what the facts show, for example "199af37 (origin/ops/60-x tip at check time)", "3498315 (pushed; origin/learn/66-x has since moved ahead)", "a32972d (no branch tip)", "c8522a61 (only in the worker checkout)", and drop the contradicted label. A commit only the worker's checkout has is normal work in progress, not a problem. When the conversation reports a push the facts do not show yet, write "push reported in the conversation; the local tracking ref does not show it yet". Never copy the Git facts section itself into any field.
 - Commitments: what the agent promised to do, with a due time when one was said.
 - Waiting on owner: questions or approvals the agent needs from the owner.
 - Decisions: decisions made in this span, with the reason ("why"), the owner's exact words ("quote") and the entry id where it was made.
@@ -152,7 +152,6 @@ export function buildUserMessage(input: ObserverPromptInput): string {
 		"",
 		"## Current active work",
 		input.activeWork?.trim() || "(none)",
-		...(input.activeWorkGit ? ["", input.activeWorkGit] : []),
 		"",
 		"## Previous summary of this session",
 		input.previousSummary?.trim() || "(none: this is the first span of the session)",
@@ -160,6 +159,8 @@ export function buildUserMessage(input: ObserverPromptInput): string {
 		"## Existing memories (do not propose these again)",
 		input.memories.length ? input.memories.map(m => `- ${m.replace(/\s+/g, " ").trim()}`).join("\n") : "(none)",
 		"",
+		// Late in the message: the facts end in time stamps, and what precedes them stays cacheable.
+		...(input.activeWorkGit ? [input.activeWorkGit, ""] : []),
 		"## Conversation span",
 		input.span,
 		"",

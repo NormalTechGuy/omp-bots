@@ -181,7 +181,7 @@ export class Observer {
 			today: localDate(now),
 			openThreads: lib.read(threadsPath(agentFolder, args.project))?.body,
 			activeWork,
-			activeWorkGit: activeWork ? await checkShas(activeWork, args.repo, { now }) : undefined,
+			activeWorkGit: activeWork ? (await checkShas(activeWork, args.repo, { now }))?.text : undefined,
 			previousSummary: sessionRel ? sessionSummary(lib.read(sessionRel)?.body) : undefined,
 			memories,
 			span: span.text,

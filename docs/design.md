@@ -139,18 +139,22 @@ the whole prefix (cache read $0.20/M); a change in the middle re-writes everythi
   the cut record, so it is byte-stable, and it sits where the cut already rewrote the cache, so it
   costs no extra cache write.
 - **Git facts**: the SHAs in the active work note are copied from the conversation with labels such
-  as "local", "remote" or "MR head", which go stale. Wherever the note enters a context (the
-  handoff, the fold, the note-taker's own input) it is introduced as notes from the conversation
-  and followed by a separate "Git facts" block, stamped with its check time: for each SHA (at most
-  24) whether the project's repository has that commit (else whether the worker checkout named on
-  the item's "Checkout:" line has it; at most 8 checkouts, looked in read-only and in parallel),
-  which local and `origin/` branches point at it, and where each branch the item names points now.
-  `!` lines mark only labels that contradict origin: a "remote" SHA that `origin/<branch>` is not
-  at, or a "local" SHA `origin/<branch>` already points at. A commit only a worker has, or a SHA
-  found nowhere, is a plain fact line. Only local git data is read, never fetched; `origin/*` is as
-  of the last fetch (FETCH_HEAD's time, shown). No repository, no git or git slower than 1.5 s
-  gives a one-line "not checked" note instead; a checkout that cannot answer is skipped. The
-  note-taker is told the facts win over the labels and rewrites the labels from them.
+  as "local", "pushed", "remote" or "MR head", which go stale. Wherever the note enters a context
+  (the handoff, the fold, the note-taker's own input, where it comes after the memories) it is
+  introduced as notes from the conversation and followed by a separate "Git facts" block that ends
+  with its check time: for each SHA (at most 24) whether the project's clone has that commit (else
+  whether the worker checkout named on the item's "Checkout:" line has it; at most 8 checkouts),
+  which branch tips are at it, and where each branch the item names points now. Labels are four
+  claims: the remote tip ("remote", "MR head", "origin/<b>"), pushed (origin/<b> contains it),
+  unpushed, and a bare "local" that claims nothing about origin; `merge-base --is-ancestor` tells
+  contained from not. `!` marks only a claim the tracking ref contradicts (a remote tip origin/<b>
+  is not at, a pushed commit it does not contain, an unpushed one it contains); a pushed commit
+  origin has moved past, a worker-only commit, a SHA found nowhere or a missing tracking ref is a
+  plain line, and an unclear branch or ambiguous SHA gets no label verdict. `origin/<b>` is the
+  clone's tracking ref as observed at check time; FETCH_HEAD's time is shown only as a hint. Git
+  runs read-only, with lazy fetching off, no repository discovery above the configured directory,
+  all within 1.5 s; anything still running then is killed with its process group. Otherwise the
+  block is one "not checked" line, never introduced as facts.
 - Pointers name a recall id: `brain_recall("t:<id>")` returns the original word for word from the
   session journal, images included, with each image's sha256 and its file in omp's blob store.
 - **Fold**: when omp decides to compact (stored history past its threshold), `session_before_compact`
