@@ -91,12 +91,22 @@ describe("checkShas", () => {
 		const { a, c } = repo();
 		remoteRef("ops/60-issue-admission", a);
 		git(["branch", "-q", "-D", "ops/60-issue-admission"]);
-		const note = `- **#60/!121 dispatcher issue admission R10**\n  - Checkout: /home/u/checkouts/adm60-r10 (branch ops/60-issue-admission)\n  - Last SHA: ${a} (local R9); remote ${c}\n`;
+		for (const shas of [`${a} (local R9); remote ${c}`, `${a} (local R9), remote ${c}`]) {
+			const note = `- **#60/!121 dispatcher issue admission R10**\n  - Checkout: /home/u/checkouts/adm60-r10 (branch ops/60-issue-admission)\n  - Last SHA: ${shas}\n`;
+			const out = (await checkShas(note, dir, { now: NOW })) ?? "";
+			expect(out).toContain(`  - ! the notes call ${s8(a)} local, but origin/ops/60-issue-admission already points at it (pushed)`);
+			expect(out).toContain(`  - ! the notes call ${s8(c)} remote, but origin/ops/60-issue-admission is ${s8(a)}`);
+			expect(out).toContain(`  - ${s8(c)}: commit, no branch points at it`);
+			expect(out).toContain(`  - branch ops/60-issue-admission: origin/ops/60-issue-admission ${s8(a)}; local absent`);
+		}
+	});
+
+	test("re-checks an origin label the note-taker wrote from earlier facts once origin has moved", async () => {
+		const { a, b } = repo();
+		remoteRef("ops/60-issue-admission", a);
+		const note = `- **#60**\n  - Last SHA: ${b} (origin/ops/60-issue-admission head as of the last fetch)\n`;
 		const out = (await checkShas(note, dir, { now: NOW })) ?? "";
-		expect(out).toContain(`  - ! the notes call ${s8(a)} local, but origin/ops/60-issue-admission already points at it (pushed)`);
-		expect(out).toContain(`  - ! the notes call ${s8(c)} remote, but origin/ops/60-issue-admission is ${s8(a)}`);
-		expect(out).toContain(`  - ${s8(c)}: commit, no branch points at it`);
-		expect(out).toContain(`  - branch ops/60-issue-admission: origin/ops/60-issue-admission ${s8(a)}; local absent`);
+		expect(out).toContain(`  - ! the notes call ${s8(b)} remote, but origin/ops/60-issue-admission is ${s8(a)}`);
 	});
 
 	test("flags a remote label for a branch origin does not have", async () => {

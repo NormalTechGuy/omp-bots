@@ -131,13 +131,15 @@ function readItems(items: Item[], branchNames: readonly string[]): void {
 				const token = m[0].toLowerCase();
 				if (!isShaLike(token)) continue;
 				const end = m.index + m[0].length;
-				const after = /^\s*\(([^)]*)\)/.exec(segment.slice(end))?.[1] ?? "";
+				const paren = /^\s*\(([^)]*)\)/.exec(segment.slice(end));
+				const context = `${segment.slice(from, m.index)} ${paren?.[1] ?? ""}`;
 				// Paths and branch names are not labels ("~/.local/...", "origin/x" is handled as a branch).
-				const words = `${segment.slice(from, m.index)} ${after}`.replace(/\S*\/\S*/g, " ");
-				const remoteBranch = new RegExp(`(?<![\\w./-])${escapeRe(REMOTE)}/`).test(segment.slice(from, m.index));
+				const words = context.replace(/\S*\/\S*/g, " ");
+				const remoteBranch = new RegExp(`(?<![\\w./-])${escapeRe(REMOTE)}/`).test(context);
 				const label = LOCAL_LABEL.test(words) ? "local" : remoteBranch || REMOTE_LABEL.test(words) ? "remote" : undefined;
 				item.occurrences.push({ token, label, branch: segBranch ?? only });
-				from = end;
+				// The next SHA's label starts after this one's "(...)".
+				from = end + (paren?.[0].length ?? 0);
 			}
 		}
 	}
