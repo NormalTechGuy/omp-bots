@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { ChildProcess, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -236,6 +236,23 @@ describe("checkShas: labels against the tracking refs", () => {
 		expect(out).toContain(`  - ! the notes call ${s8(b)} the remote tip, but origin/${BRANCH} is ${s8(c)}; ${s8(c)} contains ${s8(b)} (origin moved ahead)`);
 	});
 
+	test("containment and negated labels are no tip claim; a direct origin/<b> pairing is", async () => {
+		const { a, b } = repo();
+		remoteRef(BRANCH, b);
+		for (const label of [`contained in origin/${BRANCH}`, `ancestor of origin/${BRANCH}`]) {
+			const out = await facts(item(`Last SHA: ${a} (${label})`));
+			expect(out).toContain(`  - ${s8(a)} pushed; origin/${BRANCH} has since moved ahead to ${s8(b)} (contains ${s8(a)})`);
+			expect(out).not.toContain("! ");
+		}
+		const negated = await facts(item(`Last SHA: ${a} (not the remote tip of origin/${BRANCH})`));
+		expect(negated).not.toContain("! ");
+		expect(negated).not.toContain("  - the notes");
+		for (const paired of [`${a} (origin/${BRANCH})`, `origin/${BRANCH} ${a}`]) {
+			const out = await facts(item(`Last SHA: ${paired}`));
+			expect(out).toContain(`  - ! the notes call ${s8(a)} the remote tip, but origin/${BRANCH} is ${s8(b)}; ${s8(b)} contains ${s8(a)} (origin moved ahead)`);
+		}
+	});
+
 	test("a missing tracking ref is noted, not flagged: it says nothing about the server", async () => {
 		const { a } = repo();
 		const out = await facts(item("Checkout: branch docs/7-guide", `Last SHA: ${a} (MR head)`));
@@ -275,6 +292,50 @@ describe("checkShas: which branch a SHA goes with", () => {
 });
 
 describe("checkShas: failing soft", () => {
+	test("starts no git after the time limit, even for a checkout path that resolves late", async () => {
+		const { a } = repo();
+		const slow = path.join(root, "slow");
+		fs.mkdirSync(slow);
+		const promises = fs.promises as { realpath: typeof fs.promises.realpath; stat: typeof fs.promises.stat };
+		const { realpath, stat } = promises;
+		// node's spawn() starts every child through ChildProcess.prototype.spawn (not in the typings).
+		const proto = ChildProcess.prototype as unknown as { spawn: (this: ChildProcess, options: { args: string[] }) => unknown };
+		const protoSpawn = proto.spawn;
+		const { promise: gate, resolve: open } = Promise.withResolvers<void>();
+		const { promise: statDone, resolve: onStat } = Promise.withResolvers<void>();
+		const spawned: { args: string[]; afterReturn: boolean }[] = [];
+		let returned = false;
+		try {
+			// The slow checkout's realpath answers only when the test says so, after checkShas has returned.
+			promises.realpath = (async (p: fs.PathLike) => {
+				if (p === slow) await gate;
+				return realpath(p);
+			}) as typeof realpath;
+			promises.stat = (async (p: fs.PathLike) => {
+				const s = await stat(p);
+				if (p === slow) onStat();
+				return s;
+			}) as typeof stat;
+			proto.spawn = function (this: ChildProcess, options: { args: string[] }) {
+				spawned.push({ args: options.args, afterReturn: returned });
+				return protoSpawn.call(this, options);
+			};
+			const result = await checkShas(item(`Checkout: ${slow}`, `Last SHA: ${a}`), dir, { timeoutMs: 300 });
+			returned = true;
+			expect(result?.checked).toBe(true);
+			expect(spawned.length).toBeGreaterThanOrEqual(3);
+			open();
+			await statDone;
+			// Let the late lookup's continuation run to where it would spawn.
+			await new Promise(r => setImmediate(r));
+			expect(spawned.filter(s => s.afterReturn)).toEqual([]);
+		} finally {
+			promises.realpath = realpath;
+			promises.stat = stat;
+			proto.spawn = protoSpawn;
+		}
+	});
+
 	test("is quiet without a repository path and says 'not checked' when there is no repository at the root", async () => {
 		const note = item("Last SHA: 0badc0de1");
 		expect(await checkShas(note, undefined)).toBeUndefined();

@@ -62,10 +62,12 @@ const PATH_SPAN = /\S*\/\S*/g;
 /** A field that holds SHAs only: there, all-letter or all-digit hex counts too when git resolves it. */
 const SHA_FIELD = /^\s*-\s*(?:last\s+)?sha\s*:/i;
 const CHECKOUT_FIELD = /^\s*-\s*checkout\s*:/i;
-/** "origin/<b>" is not cleared; the others are checked in this order ("not pushed" before "pushed"). */
+/** Checked in this order: "not pushed" before "pushed", and any other negation makes the label unclear. */
 const UNPUSHED_LABEL = /\b(?:unpushed|not (?:yet )?pushed|local[- ]only|only local)\b/i;
-const PUSHED_LABEL = /\b(?:pushed|published)\b/i;
-const TIP_LABEL = /\b(?:remote|origin|MR head)\b/i;
+const NEGATION = /\b(?:not|no longer|never|isn't|wasn't)\b/i;
+const PUSHED_LABEL = /\b(?:pushed|published|contained in|ancestor of|merged into)\b/i;
+/** Only affirmative tip words; a mere mention of origin/<b> is no tip claim. */
+const TIP_LABEL = /\b(?:remote(?: head| tip)?|MR head)\b/i;
 const LOCAL_LABEL = /\blocal\b/i;
 const BRANCH_NAME = "([\\w.-]+(?:/[\\w.-]+)*)";
 
@@ -152,11 +154,20 @@ function clausesOf(line: string): string[] {
 	return out;
 }
 
-function labelOf(context: string): Label | undefined {
-	const words = context.replace(PATH_SPAN, " ");
+/**
+ * The claim a SHA's label makes, from the text before it in its clause and its
+ * own "(...)". A tip claim needs a tip word or a direct pairing: "origin/<b> SHA"
+ * or "SHA (origin/<b>)" (optionally "... tip ..." / "... head ..." inside).
+ */
+function labelOf(before: string, paren: string): Label | undefined {
+	const words = `${before} ${paren}`.replace(PATH_SPAN, " ");
 	if (UNPUSHED_LABEL.test(words)) return "unpushed";
+	if (NEGATION.test(words)) return undefined;
 	if (PUSHED_LABEL.test(words)) return "pushed";
-	if (new RegExp(`(?<![\\w./-])${REMOTE}/[\\w.-]`).test(context) || TIP_LABEL.test(words)) return "tip";
+	const origin = `${escapeRe(REMOTE)}/[\\w.-]+(?:/[\\w.-]+)*`;
+	const paired =
+		new RegExp(`(?<![\\w./-])${origin}\\s*:?\\s*$`).test(before) || new RegExp(`^\\s*${origin}(?:\\s+(?:tip|head)\\b.*)?\\s*$`, "i").test(paren);
+	if (paired || TIP_LABEL.test(words)) return "tip";
 	return LOCAL_LABEL.test(words) ? "local" : undefined;
 }
 
@@ -186,7 +197,7 @@ function parseNote(note: string): Item[] {
 				if (!strict && !shaField) continue;
 				const end = m.index + m[0].length;
 				const paren = /^\s*\(([^)]*)\)/.exec(clause.slice(end));
-				const label = labelOf(`${clause.slice(from, m.index)} ${paren?.[1] ?? ""}`);
+				const label = labelOf(clause.slice(from, m.index), paren?.[1] ?? "");
 				current.occurrences.push({ token, loose: !strict, label, clause });
 				// The next SHA's label starts after this one's "(...)".
 				from = end + (paren?.[0].length ?? 0);
@@ -261,9 +272,16 @@ interface GitResult {
 /** Git processes of one check, each in its own process group so it can be killed with its children. */
 class GitPool {
 	readonly #procs: { child: ChildProcess; exited: Promise<void> }[] = [];
+	#closed = false;
 
-	/** Run git in `dir` (canonical path) and collect its output; rejects only when git cannot be started. */
+	/** No git starts after this: a lookup whose path resolves late is rejected instead of run. */
+	close(): void {
+		this.#closed = true;
+	}
+
+	/** Run git in `dir` (canonical path) and collect its output; rejects when the pool is closed or git cannot be started. */
 	run(dir: string, args: string[], input?: string): Promise<GitResult> {
+		if (this.#closed) return Promise.reject(new GitFailure("the time limit has passed"));
 		const { promise, resolve, reject } = Promise.withResolvers<GitResult>();
 		let child: ChildProcess;
 		try {
@@ -294,8 +312,9 @@ class GitPool {
 		return promise;
 	}
 
-	/** Kill whatever still runs (SIGTERM, then SIGKILL to the group) and wait until it has exited. */
+	/** Close the pool to new git, kill whatever still runs (SIGTERM, then SIGKILL to the group) and wait until it has exited. */
 	async stop(): Promise<void> {
+		this.close();
 		const live = this.#procs.filter(p => p.child.exitCode === null && p.child.signalCode === null && p.child.pid !== undefined);
 		if (live.length === 0) return;
 		const signal = (sig: NodeJS.Signals) => {
@@ -609,8 +628,11 @@ export async function checkShas(note: string, repo: string | undefined, opts: Sh
 	const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
 	const pool = new GitPool();
 	const { promise: expired, resolve: expire } = Promise.withResolvers<typeof EXPIRED>();
-	// The deadline covers everything below, parsing included.
-	const timer = setTimeout(() => expire(EXPIRED), timeoutMs);
+	// The deadline covers everything below, parsing included; once it passes, no further git starts.
+	const timer = setTimeout(() => {
+		pool.close();
+		expire(EXPIRED);
+	}, timeoutMs);
 	try {
 		const items = parseNote(note);
 		const tokens = [...new Set(items.flatMap(i => i.occurrences.map(o => o.token)))];

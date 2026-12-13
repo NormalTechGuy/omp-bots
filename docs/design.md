@@ -145,16 +145,19 @@ the whole prefix (cache read $0.20/M); a change in the middle re-writes everythi
   with its check time: for each SHA (at most 24) whether the project's clone has that commit (else
   whether the worker checkout named on the item's "Checkout:" line has it; at most 8 checkouts),
   which branch tips are at it, and where each branch the item names points now. Labels are four
-  claims: the remote tip ("remote", "MR head", "origin/<b>"), pushed (origin/<b> contains it),
-  unpushed, and a bare "local" that claims nothing about origin; `merge-base --is-ancestor` tells
-  contained from not. `!` marks only a claim the tracking ref contradicts (a remote tip origin/<b>
-  is not at, a pushed commit it does not contain, an unpushed one it contains); a pushed commit
-  origin has moved past, a worker-only commit, a SHA found nowhere or a missing tracking ref is a
-  plain line, and an unclear branch or ambiguous SHA gets no label verdict. `origin/<b>` is the
-  clone's tracking ref as observed at check time; FETCH_HEAD's time is shown only as a hint. Git
-  runs read-only, with lazy fetching off, no repository discovery above the configured directory,
-  all within 1.5 s; anything still running then is killed with its process group. Otherwise the
-  block is one "not checked" line, never introduced as facts.
+  claims: the remote tip ("remote", "remote head", "MR head", or a direct "origin/<b> SHA" or
+  "SHA (origin/<b>)" pairing; a mere mention of origin/<b> is none), pushed ("pushed", "contained
+  in", "ancestor of": origin/<b> contains it), unpushed, and a bare "local" that claims nothing
+  about origin; any other negation ("not the remote tip") gets no verdict. `merge-base
+  --is-ancestor` tells contained from not. `!` marks only a claim the tracking ref contradicts (a
+  remote tip origin/<b> is not at, a pushed commit it does not contain, an unpushed one it
+  contains); a pushed commit origin has moved past, a worker-only commit, a SHA found nowhere or a
+  missing tracking ref is a plain line, and an unclear branch or ambiguous SHA gets no label
+  verdict. `origin/<b>` is the clone's tracking ref as observed at check time; FETCH_HEAD's time is
+  shown only as a hint. Git runs read-only, with lazy fetching off, no repository discovery above
+  the configured directory, all within 1.5 s; when that passes no further git starts, and anything
+  still running is killed with its process group. Otherwise the block is one "not checked" line,
+  never introduced as facts.
 - Pointers name a recall id: `brain_recall("t:<id>")` returns the original word for word from the
   session journal, images included, with each image's sha256 and its file in omp's blob store.
 - **Fold**: when omp decides to compact (stored history past its threshold), `session_before_compact`
