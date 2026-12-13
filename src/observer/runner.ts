@@ -12,6 +12,7 @@ import { commitLibrary } from "../library/git";
 import { activeWorkPath, type ObserverLibrary, type ObserverMemory, applyObservation, findSessionNote, localDate, threadsPath } from "./apply";
 import { OBSERVER_SYSTEM, buildUserMessage, parseObserverOutput } from "./prompt";
 import { serializeSpan, spanChars } from "./serialize";
+import { checkShas } from "./sha-check";
 
 /** Characters per token used for thresholds. */
 const CHARS_PER_TOKEN = 2.3;
@@ -150,8 +151,12 @@ export class Observer {
 		return newChars >= threshold && this.#now().getTime() - lastActivityAt >= settings.idleMinutes * 60_000;
 	}
 
-	/** Observe the new span of a session once (see the class invariants). */
-	async run(args: { sessionId: string; entries: readonly SessionEntryLike[]; project?: string; signal?: AbortSignal }): Promise<ObserverRun> {
+	/**
+	 * Observe the new span of a session once (see the class invariants). `repo` is the
+	 * project's git repository: the SHAs of the current active work note are checked in
+	 * it and the facts given to the model beside the note.
+	 */
+	async run(args: { sessionId: string; entries: readonly SessionEntryLike[]; project?: string; repo?: string; signal?: AbortSignal }): Promise<ObserverRun> {
 		const { caller, lib, memory, settings, agentFolder, stateFile } = this.#opts;
 		const idle = (reason: string): ObserverRun => ({ ran: false, reason, costUsd: 0, wrote: [], candidates: 0 });
 		if (!settings.enabled) return idle("note-taker is disabled");
@@ -169,12 +174,14 @@ export class Observer {
 			.sort((a, b) => b.fm.created.localeCompare(a.fm.created))
 			.slice(0, MAX_MEMORY_LINES)
 			.map(m => m.statement);
+		const activeWork = lib.read(activeWorkPath(agentFolder, args.project))?.body;
 		const user = buildUserMessage({
 			agentName: agentFolder,
 			project: args.project,
 			today: localDate(now),
 			openThreads: lib.read(threadsPath(agentFolder, args.project))?.body,
-			activeWork: lib.read(activeWorkPath(agentFolder, args.project))?.body,
+			activeWork,
+			activeWorkGit: activeWork ? await checkShas(activeWork, args.repo, { now }) : undefined,
 			previousSummary: sessionRel ? sessionSummary(lib.read(sessionRel)?.body) : undefined,
 			memories,
 			span: span.text,

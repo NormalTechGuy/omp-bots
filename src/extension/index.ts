@@ -22,8 +22,8 @@ import { OmpWorkerEmbedder } from "../embed/omp-worker";
 import { commitLibrary } from "../library/git";
 import { Library, sha256 } from "../library/notes";
 import { MemoryStore, renderMemory } from "../memory/store";
-import { activeWorkPath, threadsPath } from "../observer/apply";
 import { Observer } from "../observer/runner";
+import { foldDigest, handoffText } from "./handoff";
 import { buildRulesBlock } from "./rules";
 import { writePointer } from "./pointer";
 import {
@@ -45,8 +45,6 @@ const RECALL_TYPE = "omp-bots/recall";
 const RECALL_WAIT_MS = 3_000;
 /** Longest automatic recall waits for the query's vector before searching on keywords and links alone. */
 const QUERY_EMBED_MS = 1_500;
-/** Largest active-work note carried into a cut's handoff (characters). */
-const HANDOFF_MAX_CHARS = 6_000;
 /** After a failed note-taker call, the next automatic one waits this long. */
 const OBSERVER_RETRY_MS = 5 * 60_000;
 /** Most images brain_recall returns from one pointer. */
@@ -378,7 +376,7 @@ export default function ompBots(pi: ExtensionAPI) {
 		}
 		trace("context:decided", { cut: next ?? null });
 		if (next) {
-			const handoff = handoffText(r);
+			const handoff = await handoffText(r.id, r.lib);
 			if (handoff) next.handoff = handoff;
 			pi.appendEntry<CutRecord>(CUT_ENTRY_TYPE, next);
 			cut = next;
@@ -390,30 +388,13 @@ export default function ompBots(pi: ExtensionAPI) {
 		return { messages: view.messages as never };
 	});
 
-	/**
-	 * The handoff for a new cut: the agent's active work note as the note-taker
-	 * last wrote it, introduced as notes that may be out of date. Undefined when
-	 * nothing is in flight.
-	 */
-	function handoffText(r: Runtime): string | undefined {
-		const rel = activeWorkPath(r.id.folder, r.id.projectId);
-		const note = r.lib.read(rel);
-		let body = note?.body.trim() ?? "";
-		if (!body.includes("- **")) return undefined;
-		if (body.length > HANDOFF_MAX_CHARS) {
-			body = `${body.slice(0, body.lastIndexOf("\n", HANDOFF_MAX_CHARS))}\n\n(The rest is cut to fit; read the note for all of it.)`;
-		}
-		const updated = typeof note?.fm?.updated === "string" ? `, updated ${note.fm.updated}` : "";
-		return `Your notes on the work in flight (${rel} in your library${updated}). Older output before this point was trimmed from your view; your note-taker wrote these notes from it so you can pick the work back up. They can be out of date: check GitLab and your workers before acting on them. Open threads: ${threadsPath(r.id.folder, r.id.projectId)}.\n\n${body}`;
-	}
-
 	/** Run the note-taker in the background unless a run is in progress or one failed recently. */
 	function observeNow(r: Runtime, ctx: ExtensionContext, why: string): void {
 		if (r.observing || (r.observerFailedAt !== undefined && Date.now() - r.observerFailedAt < OBSERVER_RETRY_MS)) return;
 		const entries = branchOf(ctx);
 		trace("observer:start", { why });
 		r.observing = r.observer
-			.run({ sessionId: r.sessionId, entries, project: r.id.projectId })
+			.run({ sessionId: r.sessionId, entries, project: r.id.projectId, repo: r.id.projectPath })
 			.then(report => {
 				trace("observer:end", { ran: report.ran, reason: report.reason ?? null, wrote: report.wrote.length, costUsd: report.costUsd });
 				if (!report.ran && report.reason?.startsWith("model call failed")) r.observerFailedAt = Date.now();
@@ -448,7 +429,7 @@ export default function ompBots(pi: ExtensionAPI) {
 			}
 		}
 		if (keptAt < 0 || observedAt < lastFolded) return;
-		const digest = foldDigest(rt);
+		const digest = await foldDigest(rt.id, rt.lib);
 		if (!digest) return;
 		// A fold must shrink the conversation: when the library notes are about as large as
 		// what would be folded away (a short conversation), omp's own compaction does better.
@@ -468,21 +449,6 @@ export default function ompBots(pi: ExtensionAPI) {
 			}),
 		};
 	});
-
-	function foldDigest(r: Runtime): string {
-		const parts: string[] = [];
-		const base = r.id.projectId ? `${r.id.folder}/Projects/${r.id.projectId}` : r.id.folder;
-		const active = r.lib.read(activeWorkPath(r.id.folder, r.id.projectId));
-		if (active?.body.includes("- **")) parts.push(`## Active work\n\n${active.body.replace(/^# Active work\s*/, "").trim()}`);
-		const threads = r.lib.read(`${base}/Open threads.md`);
-		if (threads?.body.trim()) parts.push(`## Open threads\n\n${threads.body.trim()}`);
-		const logs = r.lib.list(`${base}/Log`, { ext: ".md" }).slice(-3);
-		for (const rel of logs) {
-			const note = r.lib.read(rel);
-			if (note?.body.trim()) parts.push(`## Log ${path.basename(rel, ".md")}\n\n${note.body.trim()}`);
-		}
-		return parts.join("\n\n");
-	}
 
 	// ---- each owner message: rules block + recall at the end ---------------------------
 	pi.on("before_agent_start", async (event, ctx) => {

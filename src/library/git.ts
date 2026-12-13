@@ -12,8 +12,8 @@ const REQUIRED_IGNORES = [".omp-bots/", ".obsidian/workspace*"];
 
 const DEFAULT_AUTHOR = { name: "omp-bots", email: "omp-bots@localhost" };
 
-/** Variables that would point git at another repository than the library. */
-const GIT_LOCATION_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"];
+/** Variables that would point git at another repository than the one it is run in. */
+export const GIT_LOCATION_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"];
 
 /**
  * Make sure `<root>/.gitignore` ignores `.omp-bots/` and

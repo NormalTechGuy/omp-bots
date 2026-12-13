@@ -138,6 +138,17 @@ the whole prefix (cache read $0.20/M); a change in the middle re-writes everythi
   one message right after the trimmed part, for as long as that cut is the latest. It is stored in
   the cut record, so it is byte-stable, and it sits where the cut already rewrote the cache, so it
   costs no extra cache write.
+- **Git facts**: the SHAs in the active work note are copied from the conversation with labels such
+  as "local", "remote" or "MR head", which go stale. Wherever the note enters a context (the
+  handoff, the fold, the note-taker's own input) it is introduced as notes from the conversation
+  and followed by a separate "Git facts" block, stamped with its check time: for each SHA (at most
+  24) whether the project's repository has that commit, which local and `origin/` branches point at
+  it, where each branch the item names points now, and `!` lines where a label contradicts that
+  (a "remote" SHA that `origin/<branch>` is not at, a "local" SHA already on origin, a SHA that is
+  no commit or is ambiguous). Only local git data is read, never fetched; `origin/*` is as of the
+  last fetch (FETCH_HEAD's time, shown). No repository, no git or git slower than 1.5 s gives a
+  one-line "not checked" note instead. The note-taker is told the facts win over the labels and
+  rewrites the labels from them.
 - Pointers name a recall id: `brain_recall("t:<id>")` returns the original word for word from the
   session journal, images included, with each image's sha256 and its file in omp's blob store.
 - **Fold**: when omp decides to compact (stored history past its threshold), `session_before_compact`
