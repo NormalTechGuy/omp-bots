@@ -12,17 +12,21 @@ import { FakeCaller, agent, at, memoryStore, owner, tempLibrary } from "./observ
 const NOW = new Date("2026-12-13T19:00:00Z");
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
+let root: string;
+/** The project clone under test; worker checkouts go next to it in `root`. */
 let dir: string;
 
 beforeEach(() => {
-	dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-bots-shacheck-"));
+	root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-bots-shacheck-"));
+	dir = path.join(root, "repo");
+	fs.mkdirSync(dir);
 });
 
 afterEach(() => {
-	fs.rmSync(dir, { recursive: true, force: true });
+	fs.rmSync(root, { recursive: true, force: true });
 });
 
-function git(args: string[], input?: string): string {
+function git(args: string[], input?: string, cwd = dir): string {
 	const env: Record<string, string | undefined> = {
 		...process.env,
 		GIT_AUTHOR_NAME: "T",
@@ -33,7 +37,7 @@ function git(args: string[], input?: string): string {
 		GIT_COMMITTER_DATE: "2026-12-13T12:00:00Z",
 	};
 	for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"]) delete env[k];
-	const r = spawnSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd: dir, env, input, encoding: "utf8" });
+	const r = spawnSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd, env, input, encoding: "utf8" });
 	if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
 	return r.stdout.trim();
 }
@@ -72,7 +76,8 @@ describe("checkShas", () => {
 		expect(out).toContain(`## Git facts (checked 2026-12-13 19:00 UTC in ${dir}; local git data only, nothing fetched)`);
 		expect(out).toContain(`  - ${s8(a)}: commit, at local main\n`);
 		expect(out).toContain(`  - ${s8(b)}: commit, at local ops/60-issue-admission`);
-		expect(out).toContain("  - ! 0badc0de1: no such commit in this repository");
+		expect(out).toContain("  - 0badc0de1: not found in this clone");
+		expect(out).not.toContain("! ");
 		expect(out).toContain("This clone was never fetched");
 	});
 
@@ -134,7 +139,45 @@ describe("checkShas", () => {
 		}
 		for (const body of pair.bodies) expect(git(["hash-object", "-t", "commit", "-w", "--stdin"], body).startsWith(pair.prefix)).toBe(true);
 		const out = (await checkShas(`- **x**\n  - Last SHA: ${pair.prefix}\n`, dir, { now: NOW })) ?? "";
-		expect(out).toContain(`  - ! ${pair.prefix}: ambiguous, several commits start with it`);
+		expect(out).toContain(`  - ${pair.prefix}: ambiguous in this clone, several commits start with it`);
+	});
+
+	test("finds a commit only a worker's checkout has, without calling it a contradiction", async () => {
+		const { a } = repo();
+		remoteRef("ops/60-issue-admission", a);
+		const worker = path.join(root, "worker");
+		git(["clone", "-q", dir, worker]);
+		git(["commit", "-q", "--allow-empty", "-m", "W"], undefined, worker);
+		const w = git(["rev-parse", "HEAD"], undefined, worker);
+		const plain = path.join(root, "plain");
+		fs.mkdirSync(plain);
+		const note = [
+			"- **#66 citations**",
+			`  - Checkout: ${worker} (branch ops/60-issue-admission)`,
+			`  - Last SHA: ${w} (local R8); 0badc0de1`,
+			"- **#71 graph**",
+			`  - Checkout: ${plain}`,
+			"  - Last SHA: 1c1c4667 (local)",
+		].join("\n");
+		const out = (await checkShas(note, dir, { now: NOW })) ?? "";
+		expect(out).toContain(`  - ${s8(w)}: commit in ${worker} (worker checkout), not in this clone`);
+		expect(out).toContain("  - 0badc0de1: not found in this clone or the item's checkout");
+		// A directory that is no git repository is not looked in.
+		expect(out).toEndWith("- #71 graph\n  - 1c1c4667: not found in this clone");
+		expect(out).not.toContain("! ");
+	});
+
+	test("still flags a worker's commit the notes call remote when origin is elsewhere", async () => {
+		const { a } = repo();
+		remoteRef("ops/60-issue-admission", a);
+		const worker = path.join(root, "worker");
+		git(["clone", "-q", dir, worker]);
+		git(["commit", "-q", "--allow-empty", "-m", "W"], undefined, worker);
+		const w = git(["rev-parse", "HEAD"], undefined, worker);
+		const note = `- **#60**\n  - Checkout: ${worker} (branch ops/60-issue-admission)\n  - Last SHA: remote ${w.slice(0, 10)}\n`;
+		const out = (await checkShas(note, dir, { now: NOW })) ?? "";
+		expect(out).toContain(`  - ! the notes call ${s8(w)} remote, but origin/ops/60-issue-admission is ${s8(a)}`);
+		expect(out).toContain(`  - ${s8(w)}: commit in ${worker} (worker checkout), not in this clone`);
 	});
 
 	test("ignores hex-looking words that are not SHAs", async () => {

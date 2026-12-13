@@ -142,13 +142,15 @@ the whole prefix (cache read $0.20/M); a change in the middle re-writes everythi
   as "local", "remote" or "MR head", which go stale. Wherever the note enters a context (the
   handoff, the fold, the note-taker's own input) it is introduced as notes from the conversation
   and followed by a separate "Git facts" block, stamped with its check time: for each SHA (at most
-  24) whether the project's repository has that commit, which local and `origin/` branches point at
-  it, where each branch the item names points now, and `!` lines where a label contradicts that
-  (a "remote" SHA that `origin/<branch>` is not at, a "local" SHA already on origin, a SHA that is
-  no commit or is ambiguous). Only local git data is read, never fetched; `origin/*` is as of the
-  last fetch (FETCH_HEAD's time, shown). No repository, no git or git slower than 1.5 s gives a
-  one-line "not checked" note instead. The note-taker is told the facts win over the labels and
-  rewrites the labels from them.
+  24) whether the project's repository has that commit (else whether the worker checkout named on
+  the item's "Checkout:" line has it; at most 8 checkouts, looked in read-only and in parallel),
+  which local and `origin/` branches point at it, and where each branch the item names points now.
+  `!` lines mark only labels that contradict origin: a "remote" SHA that `origin/<branch>` is not
+  at, or a "local" SHA `origin/<branch>` already points at. A commit only a worker has, or a SHA
+  found nowhere, is a plain fact line. Only local git data is read, never fetched; `origin/*` is as
+  of the last fetch (FETCH_HEAD's time, shown). No repository, no git or git slower than 1.5 s
+  gives a one-line "not checked" note instead; a checkout that cannot answer is skipped. The
+  note-taker is told the facts win over the labels and rewrites the labels from them.
 - Pointers name a recall id: `brain_recall("t:<id>")` returns the original word for word from the
   session journal, images included, with each image's sha256 and its file in omp's blob store.
 - **Fold**: when omp decides to compact (stored history past its threshold), `session_before_compact`

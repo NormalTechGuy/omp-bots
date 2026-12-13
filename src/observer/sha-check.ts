@@ -2,12 +2,14 @@
  * Checks the commit SHAs of the active work note against the project's git
  * repository, using only what the clone already holds (never fetches): does
  * each SHA name a commit, which branches point at it, and where the branches
- * the note names point now. The note-taker copies SHAs and labels such as
- * "local", "remote" or "MR head" from the conversation; these facts sit beside
- * them so the agent and the note-taker can tell the two apart.
+ * the note names point now. A SHA the clone lacks is also looked up in the
+ * worker checkout its item names, since workers commit locally before they
+ * push. The note-taker copies SHAs and labels such as "local", "remote" or
+ * "MR head" from the conversation; these facts sit beside them so the agent
+ * and the note-taker can tell the two apart.
  *
  * Never throws: no repository, no git or a slow git give a one-line "not
- * checked" note instead of facts.
+ * checked" note instead of facts; a checkout that cannot answer is skipped.
  */
 
 import * as fs from "node:fs";
@@ -16,6 +18,8 @@ import { GIT_LOCATION_ENV } from "../library/git";
 
 /** Most distinct SHAs looked up from one note. */
 const MAX_SHAS = 24;
+/** Most worker checkouts looked in for one note. */
+const MAX_CHECKOUTS = 8;
 /** Longest facts block (characters). */
 const MAX_CHARS = 3_000;
 /** Longest git may take for all lookups together before the check gives up. */
@@ -52,6 +56,8 @@ interface Item {
 	text: string;
 	occurrences: Occurrence[];
 	branches: string[];
+	/** Existing directories named on the item's "Checkout:" line (worker checkouts). */
+	checkouts: string[];
 }
 
 type Lookup = { kind: "commit"; sha: string } | { kind: "missing" | "ambiguous" } | { kind: "other"; sha: string; type: string };
@@ -64,6 +70,8 @@ interface Repo {
 	/** Commit → branch refs pointing at it, as shown ("origin/x", "local x"). */
 	pointing: Map<string, string[]>;
 	lookups: Map<string, Lookup>;
+	/** Lookups in the worker checkouts that answered in time, by checkout path. */
+	elsewhere: Map<string, Map<string, Lookup>>;
 	/** mtime of FETCH_HEAD, when the clone was ever fetched. */
 	fetchedAt?: Date;
 }
@@ -101,22 +109,48 @@ function branchesIn(text: string, candidates: readonly string[]): string[] {
 	return out;
 }
 
-/** The SHA tokens of a note, by item ("- **title**" lines start items). */
+/** Existing directories named on a "Checkout:" line ("~/" expanded). */
+function checkoutPaths(line: string): string[] {
+	const out: string[] = [];
+	for (const m of line.matchAll(/(?<![\w.~-])(?:~\/|\/)[^\s;,()]+/g)) {
+		const p = m[0].replace(/\.+$/, "");
+		const abs = p.startsWith("~/") ? path.join(process.env.HOME ?? "", p.slice(2)) : p;
+		try {
+			if (fs.statSync(abs).isDirectory()) out.push(abs);
+		} catch {
+			// a removed checkout is simply not looked in
+		}
+	}
+	return out;
+}
+
+/** The items of a note ("- **title**" lines start items) with the checkouts they name. */
 function parseNote(note: string): Item[] {
 	const items: Item[] = [];
 	let current: Item | undefined;
 	for (const line of note.split("\n")) {
 		const head = /^- \*\*(.+?)\*\*/.exec(line);
 		if (head?.[1]) {
-			current = { title: head[1], text: "", occurrences: [], branches: [] };
+			current = { title: head[1], text: "", occurrences: [], branches: [], checkouts: [] };
 			items.push(current);
 		} else if (!current) {
-			current = { title: "(outside any item)", text: "", occurrences: [], branches: [] };
+			current = { title: "(outside any item)", text: "", occurrences: [], branches: [], checkouts: [] };
 			items.push(current);
 		}
 		current.text += `${line}\n`;
+		if (/^\s*- Checkout:/i.test(line)) current.checkouts.push(...checkoutPaths(line));
 	}
 	return items;
+}
+
+/** Distinct SHA-like tokens of `text`, lower-cased, in order. */
+function shaTokens(text: string): string[] {
+	const tokens: string[] = [];
+	for (const m of text.matchAll(SHA_TOKEN)) {
+		const t = m[0].toLowerCase();
+		if (isShaLike(t) && !tokens.includes(t)) tokens.push(t);
+	}
+	return tokens;
 }
 
 /** Fill each item's occurrences and named branches, given the repository's branch names. */
@@ -145,21 +179,42 @@ function readItems(items: Item[], branchNames: readonly string[]): void {
 	}
 }
 
-function gitEnv(): Record<string, string | undefined> {
+/** Environment for read-only git; `ceiling` stops git from finding a repository above that directory. */
+function gitEnv(ceiling?: string): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
 	for (const k of GIT_LOCATION_ENV) delete env[k];
+	if (ceiling) env.GIT_CEILING_DIRECTORIES = ceiling;
 	return env;
 }
 
-/** Read refs, look up tokens and find FETCH_HEAD; throws GitFailure with a short reason. */
-async function readRepo(repo: string, tokens: readonly string[], timeoutMs: number): Promise<Repo> {
+const CAT_FILE = ["-c", "core.disambiguate=commit", "cat-file", "--batch-check=%(objectname) %(objecttype)"];
+
+function parseLookups(out: string, tokens: readonly string[]): Map<string, Lookup> {
+	const lookups = new Map<string, Lookup>();
+	const lines = out.split("\n");
+	tokens.forEach((token, i) => {
+		const [first, second] = (lines[i] ?? "").split(" ");
+		if (second === "missing" || second === "ambiguous") lookups.set(token, { kind: second });
+		else if (first && second === "commit") lookups.set(token, { kind: "commit", sha: first });
+		else if (first && second) lookups.set(token, { kind: "other", sha: first, type: second });
+		else lookups.set(token, { kind: "missing" });
+	});
+	return lookups;
+}
+
+/**
+ * Read refs, look up tokens and find FETCH_HEAD in `repo`, and look up each
+ * checkout's tokens there, all in parallel within one time limit. Throws
+ * GitFailure with a short reason when `repo` cannot answer; a checkout that
+ * is no repository, fails or is too slow is left out.
+ */
+async function readRepo(repo: string, tokens: readonly string[], checkouts: Map<string, string[]>, timeoutMs: number): Promise<Repo> {
 	if (!fs.existsSync(repo)) throw new GitFailure(`${repo} does not exist`);
-	const env = gitEnv();
 	const procs: Bun.Subprocess[] = [];
-	const run = async (args: string[], input?: string): Promise<string> => {
+	const run = async (dir: string, args: string[], input: string | undefined, env: Record<string, string | undefined>): Promise<string> => {
 		let proc: Bun.Subprocess;
 		try {
-			proc = Bun.spawn(["git", "-C", repo, ...args], {
+			proc = Bun.spawn(["git", "-C", dir, ...args], {
 				stdin: input === undefined ? "ignore" : Buffer.from(input),
 				stdout: "pipe",
 				stderr: "pipe",
@@ -176,26 +231,38 @@ async function readRepo(repo: string, tokens: readonly string[], timeoutMs: numb
 		]);
 		if (code !== 0) {
 			const first = errText.trim().split("\n")[0] ?? "";
-			throw new GitFailure(/not a git repository/i.test(first) ? `no git repository at ${repo}` : `git ${args[0]} failed: ${first.slice(0, 160)}`);
+			throw new GitFailure(/not a git repository/i.test(first) ? `no git repository at ${dir}` : `git ${args[0]} failed: ${first.slice(0, 160)}`);
 		}
 		return out;
 	};
+	const env = gitEnv();
 	const work = Promise.all([
-		run(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
-		run(["for-each-ref", "--format=%(objectname) %(refname) %(symref)", "refs/heads", "refs/remotes"]),
-		run(["-c", "core.disambiguate=commit", "cat-file", "--batch-check=%(objectname) %(objecttype)"], `${tokens.join("\n")}\n`),
+		run(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"], undefined, env),
+		run(repo, ["for-each-ref", "--format=%(objectname) %(refname) %(symref)", "refs/heads", "refs/remotes"], undefined, env),
+		run(repo, CAT_FILE, `${tokens.join("\n")}\n`, env),
 	]);
-	const { promise: timeout, reject } = Promise.withResolvers<never>();
-	const timer = setTimeout(() => reject(new GitFailure(`git took longer than ${timeoutMs} ms`)), timeoutMs);
+	work.catch(() => {});
+	const elsewhere = new Map<string, Map<string, Lookup>>();
+	const side = Promise.all(
+		[...checkouts].map(([dir, wanted]) =>
+			run(dir, CAT_FILE, `${wanted.join("\n")}\n`, gitEnv(path.dirname(dir))).then(
+				out => void elsewhere.set(dir, parseLookups(out, wanted)),
+				() => undefined,
+			),
+		),
+	);
+	const { promise: expired, resolve: expire } = Promise.withResolvers<"expired">();
+	const timer = setTimeout(() => expire("expired"), timeoutMs);
 	let results: [string, string, string];
 	try {
-		results = await Promise.race([work, timeout]);
-	} catch (err) {
-		for (const p of procs) p.kill();
-		work.catch(() => {});
-		throw err;
+		const first = await Promise.race([work, expired]);
+		if (first === "expired") throw new GitFailure(`git took longer than ${timeoutMs} ms`);
+		results = first;
+		// Checkouts get what is left of the time limit; the ones still running are dropped.
+		await Promise.race([side, expired]);
 	} finally {
 		clearTimeout(timer);
+		for (const p of procs) if (p.exitCode === null) p.kill();
 	}
 	const [commonDir, refsOut, objectsOut] = results;
 
@@ -218,22 +285,14 @@ async function readRepo(repo: string, tokens: readonly string[], timeoutMs: numb
 		list.push(shown);
 		pointing.set(sha, list);
 	}
-	const lookups = new Map<string, Lookup>();
-	const lines = objectsOut.split("\n");
-	tokens.forEach((token, i) => {
-		const [first, second] = (lines[i] ?? "").split(" ");
-		if (second === "missing" || second === "ambiguous") lookups.set(token, { kind: second });
-		else if (first && second === "commit") lookups.set(token, { kind: "commit", sha: first });
-		else if (first && second) lookups.set(token, { kind: "other", sha: first, type: second });
-		else lookups.set(token, { kind: "missing" });
-	});
 	let fetchedAt: Date | undefined;
 	try {
 		fetchedAt = fs.statSync(path.join(commonDir.trim(), "FETCH_HEAD")).mtime;
 	} catch {
 		fetchedAt = undefined;
 	}
-	return { heads, remotes, pointing, lookups, fetchedAt };
+	// A copy: a checkout lookup finishing after the time limit must not change what is rendered.
+	return { heads, remotes, pointing, lookups: parseLookups(objectsOut, tokens), elsewhere: new Map(elsewhere), fetchedAt };
 }
 
 function stamp(d: Date): string {
@@ -260,26 +319,37 @@ function refsAt(repo: Repo, sha: string): string {
 	return `at ${shown}${refs.length > 4 ? ` and ${refs.length - 4} more` : ""}`;
 }
 
-function shaFact(repo: Repo, token: string): { line: string; flag: boolean } {
-	const found = repo.lookups.get(token) ?? { kind: "missing" };
-	const shown = token.length > 12 ? `${token.slice(0, 8)}…` : token;
-	switch (found.kind) {
-		case "commit":
-			return { line: `${short(found.sha)}: commit, ${refsAt(repo, found.sha)}`, flag: false };
-		case "missing":
-			return { line: `${shown}: no such commit in this repository`, flag: true };
-		case "ambiguous":
-			return { line: `${shown}: ambiguous, several commits start with it`, flag: true };
-		case "other":
-			return { line: `${shown}: not a commit (a ${found.type})`, flag: true };
+/** The commit `token` names: in this clone, else in a checkout the item names. */
+function commitOf(repo: Repo, item: Item, token: string): { sha: string; checkout?: string } | undefined {
+	const here = repo.lookups.get(token);
+	if (here?.kind === "commit") return { sha: here.sha };
+	for (const dir of item.checkouts) {
+		const there = repo.elsewhere.get(dir)?.get(token);
+		if (there?.kind === "commit") return { sha: there.sha, checkout: dir };
 	}
+	return undefined;
 }
 
-/** Contradictions between an occurrence's label and where its branch points. */
-function labelCheck(repo: Repo, o: Occurrence): string | undefined {
+/** What a SHA is. Never a "!" line: a commit only a worker has, or a SHA nobody has, contradicts no label by itself. */
+function shaFact(repo: Repo, item: Item, token: string): string {
+	const shown = token.length > 12 ? `${token.slice(0, 8)}…` : token;
+	const here = repo.lookups.get(token);
+	if (here?.kind === "ambiguous") return `${shown}: ambiguous in this clone, several commits start with it`;
+	if (here?.kind === "other") return `${shown}: not a commit in this clone (a ${here.type})`;
+	const commit = commitOf(repo, item, token);
+	if (commit?.checkout) return `${short(commit.sha)}: commit in ${commit.checkout} (worker checkout), not in this clone`;
+	if (commit) return `${short(commit.sha)}: commit, ${refsAt(repo, commit.sha)}`;
+	const looked = item.checkouts.some(dir => repo.elsewhere.has(dir));
+	return `${shown}: not found in this clone${looked ? " or the item's checkout" : ""}`;
+}
+
+/**
+ * Contradictions between an occurrence's label and origin: a SHA called remote
+ * that origin/<branch> is not at, or one called local that origin/<branch> is at.
+ */
+function labelCheck(repo: Repo, item: Item, o: Occurrence): string | undefined {
 	if (!o.label || !o.branch) return undefined;
-	const found = repo.lookups.get(o.token);
-	const sha = found && (found.kind === "commit" || found.kind === "other") ? found.sha : undefined;
+	const sha = commitOf(repo, item, o.token)?.sha;
 	const shown = short(sha ?? o.token);
 	const remoteRef = `${REMOTE}/${o.branch}`;
 	const remote = repo.remotes.get(remoteRef);
@@ -288,8 +358,6 @@ function labelCheck(repo: Repo, o: Occurrence): string | undefined {
 		if (remote !== sha) return `the notes call ${shown} remote, but ${remoteRef} is ${short(remote)}`;
 		return undefined;
 	}
-	const local = repo.heads.get(o.branch);
-	if (local && local !== sha) return `the notes call ${shown} local, but local ${o.branch} is ${short(local)}`;
 	if (remote && remote === sha) return `the notes call ${shown} local, but ${remoteRef} already points at it (pushed)`;
 	return undefined;
 }
@@ -300,7 +368,7 @@ function render(items: readonly Item[], repo: Repo, repoPath: string, now: Date)
 		: `This clone was never fetched, so its ${REMOTE}/* refs are only what pushes from it left`;
 	const header = [
 		`## Git facts (checked ${stamp(now)} in ${repoPath}; local git data only, nothing fetched)`,
-		`Checked by a program, not written by the note-taker; where they disagree with the notes' labels (local, remote, pushed, MR head), these win. ${fetched}. "local" means a branch of this clone; worker checkouts elsewhere are not seen. Lines starting with "!" contradict the notes.`,
+		`Checked by a program, not written by the note-taker; where they disagree with the notes' labels (local, remote, pushed, MR head), these win. ${fetched}. "local" means a branch of this clone; a SHA this clone lacks is also looked up in the checkout its item names. Lines starting with "!" are labels that contradict origin.`,
 	];
 	const body: string[] = [];
 	for (const item of items) {
@@ -308,12 +376,11 @@ function render(items: readonly Item[], repo: Repo, repoPath: string, now: Date)
 		const flags: string[] = [];
 		const seen = new Set<string>();
 		for (const o of item.occurrences) {
-			const check = labelCheck(repo, o);
+			const check = labelCheck(repo, item, o);
 			if (check && !flags.includes(`! ${check}`)) flags.push(`! ${check}`);
 			if (seen.has(o.token)) continue;
 			seen.add(o.token);
-			const fact = shaFact(repo, o.token);
-			(fact.flag ? flags : lines).push(fact.flag ? `! ${fact.line}` : fact.line);
+			lines.push(shaFact(repo, item, o.token));
 		}
 		for (const b of item.branches) {
 			const remote = repo.remotes.get(`${REMOTE}/${b}`);
@@ -337,15 +404,23 @@ function render(items: readonly Item[], repo: Repo, repoPath: string, now: Date)
 export async function checkShas(note: string, repo: string | undefined, opts: ShaCheckOptions = {}): Promise<string | undefined> {
 	if (!repo) return undefined;
 	const items = parseNote(note);
-	const tokens: string[] = [];
-	for (const m of note.matchAll(SHA_TOKEN)) {
-		const t = m[0].toLowerCase();
-		if (isShaLike(t) && !tokens.includes(t)) tokens.push(t);
-	}
+	const tokens = shaTokens(note);
 	if (tokens.length === 0) return undefined;
 	const checked = tokens.slice(0, MAX_SHAS);
+	// Each checkout an item names is asked about that item's SHAs (at most MAX_CHECKOUTS checkouts).
+	const checkouts = new Map<string, string[]>();
+	for (const item of items) {
+		const wanted = shaTokens(item.text).filter(t => checked.includes(t));
+		if (wanted.length === 0) continue;
+		for (const dir of item.checkouts) {
+			const list = checkouts.get(dir) ?? (checkouts.size < MAX_CHECKOUTS ? [] : undefined);
+			if (!list) continue;
+			for (const t of wanted) if (!list.includes(t)) list.push(t);
+			checkouts.set(dir, list);
+		}
+	}
 	try {
-		const data = await readRepo(repo, checked, opts.timeoutMs ?? TIMEOUT_MS);
+		const data = await readRepo(repo, checked, checkouts, opts.timeoutMs ?? TIMEOUT_MS);
 		// Plain words such as "main" would match ordinary prose, so only names with "/", "-", digits and the like are looked for.
 		const remoteNames = [...data.remotes.keys()].filter(r => r.startsWith(`${REMOTE}/`)).map(r => r.slice(REMOTE.length + 1));
 		const names = [...new Set([...data.heads.keys(), ...remoteNames])].filter(n => !/^[A-Za-z]+$/.test(n) && n !== "HEAD" && !n.endsWith("/HEAD"));
