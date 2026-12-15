@@ -1,0 +1,7 @@
+setupVersion: 3
+startup:
+  setupWizard: false
+memory:
+  backend: off
+autolearn:
+  enabled: false

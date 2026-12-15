@@ -31,6 +31,8 @@ if command -v tern >/dev/null 2>&1; then
 fi
 
 # Only the link this installer made; every other extension stays.
+manager_link=$HOME/.omp/agent/extensions/omp-bots-manager.ts
+if [ "$(readlink "$manager_link" || true)" = "$SHARE/scripts/bots-extension.ts" ]; then rm -f "$manager_link"; fi
 for link in "$HOME"/.omp/agent/extensions/omp-bots "$HOME"/.omp/profiles/*/agent/extensions/omp-bots; do
 	if [ -L "$link" ]; then rm -f "$link"; say "removed extension link $link"; fi
 done

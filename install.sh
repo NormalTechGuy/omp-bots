@@ -161,6 +161,13 @@ act mkdir -p "$SHARE"
 act rsync -a --delete --exclude .git --exclude /tests --exclude /docs --exclude node_modules --exclude /models "$REPO/" "$SHARE/"
 act mkdir -p "$BIN_DIR"
 act ln -sfn "$SHARE/bin/omp-bots" "$BIN_DIR/omp-bots"
+manager_link=$HOME/.omp/agent/extensions/omp-bots-manager.ts
+act mkdir -p "$(dirname "$manager_link")"
+if [ ! -e "$manager_link" ] && [ ! -L "$manager_link" ]; then
+	act ln -s "$SHARE/scripts/bots-extension.ts" "$manager_link"
+elif [ "$(readlink "$manager_link" || true)" != "$SHARE/scripts/bots-extension.ts" ]; then
+	warn "$manager_link already exists; leaving it unchanged"
+fi
 
 say "configuration -> $CONFIG (kept if present)"
 act mkdir -p "$(dirname "$CONFIG")"

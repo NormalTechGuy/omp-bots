@@ -5,6 +5,7 @@
 # lease. One running process per (agent, project), enforced with flock.
 #
 #   omp-bots [run] [--agent A] [--project P] [--new] [--restore FILE | --resume FILE] [-- OMP_ARGS...]
+#   omp-bots bots [new | edit ID | duplicate ID | template ID | fromTemplate ID]
 #   omp-bots status   [--agent A] [--project P] [--json]
 #   omp-bots sessions [--agent A] [--project P] [--json]
 #   omp-bots projects [--agent A] [--json]
@@ -19,6 +20,8 @@ set -euo pipefail
 CONFIG=${OMP_BOTS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/omp-bots/config.json}
 STATE_ROOT=${OMP_BOTS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omp-bots}
 SHARE=${OMP_BOTS_SHARE:-${XDG_DATA_HOME:-$HOME/.local/share}/omp-bots}
+# A Tern daemon can start without the user's local install directory on PATH.
+export PATH="${PATH}:$HOME/.local/bin"
 OMP_BIN=${OMP_BOTS_OMP:-omp}
 BROKER_URL=http://127.0.0.1:18765
 
@@ -26,6 +29,15 @@ die() { printf 'omp-bots: %s\n' "$1" >&2; exit "${2:-1}"; }
 expand() { local p=$1; [[ $p == "~" || $p == "~/"* ]] && p="$HOME${p:1}"; printf '%s' "$p"; }
 absolute() { local p; p=$(expand "$1"); [[ $p == /* ]] || p="$PWD/$p"; printf '%s' "$p"; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required but not on PATH"; }
+case "${1:-}" in
+bots|new|edit|manager-api)
+	script=manager
+	if [ "$1" = manager-api ]; then script=manager-api; shift
+	elif [ "$1" = bots ]; then shift; fi
+	export OMP_BOTS_SHARE=${OMP_BOTS_SHARE:-$(dirname "$(dirname "$(realpath "$0")")")}
+	if command -v bun >/dev/null; then exec bun "$OMP_BOTS_SHARE/scripts/$script.ts" "$@"; fi
+	exec env BUN_BE_BUN=1 "$OMP_BIN" "$OMP_BOTS_SHARE/scripts/$script.ts" "$@" ;;
+esac
 need jq
 need flock
 [ -f "$CONFIG" ] || die "no config at $CONFIG (run install.sh, or copy config.example.json there)"
@@ -72,7 +84,7 @@ if [ "$cmd" = tern-plugin ]; then
 		def lua: "\"" + (gsub("\\\\"; "\\\\") | gsub("\""; "\\\"") | gsub("\n"; "\\n") | gsub("[[:cntrl:]]"; "")) + "\"";
 		def list(f): "{" + (map(f) | join(", ")) + "}";
 		"-- Written by `omp-bots tern-plugin` from the host'"'"'s omp-bots config: the agents\n-- this plugin offers where it cannot read that config.\nreturn {\n"
-		+ ([.agents | to_entries[] | select(.key | test("^[a-z][a-z0-9-]*$"))
+		+ ([.agents | to_entries[] | select(.value.archived != true) | select(.key | test("^[a-z][a-z0-9-]*$"))
 			| "\t{ id = \(.key | lua), name = \((.value.tern.label // .value.name // .key) | lua), keys = \((.value.tern.keys // []) | list(lua)), projects = \((.value.projects // {}) | keys | list(lua)), defaultProject = \(if .value.defaultProject then (.value.defaultProject | lua) else "nil" end) },\n"]
 			| join(""))
 		+ "}"
@@ -82,33 +94,42 @@ if [ "$cmd" = tern-plugin ]; then
 fi
 
 cfg() { jq -r --arg a "$agent" "$1" "$CONFIG"; }
-agent=${agent:-$(jq -r '.defaultAgent // (.agents | keys[0]) // empty' "$CONFIG")}
+agent=${agent:-$(jq -r '.defaultAgent as $d | .agents | with_entries(select(.value.archived != true)) | if .[$d // ""] then $d else keys[0] // empty end' "$CONFIG")}
 [ -n "$agent" ] || die "no agents configured in $CONFIG"
 [ "$(cfg '.agents[$a] != null')" = true ] || die "agent '$agent' is not in $CONFIG"
 [[ $agent =~ ^[a-z][a-z0-9-]*$ ]] || die "agent id '$agent' must match ^[a-z][a-z0-9-]*$"
+if [ "$cmd" = run ] && [ "$(cfg '.agents[$a].archived')" = true ]; then die "agent '$agent' is archived; restore it in omp-bots bots"; fi
 sdir="$STATE_ROOT/$agent"
 mkdir -p "$sdir"
 # Project: --project, else the one chosen with `omp-bots use` (Tern's project switcher), else the default.
-if [ -z "$project" ] && [ -s "$sdir/current-project" ]; then project=$(head -n1 "$sdir/current-project"); fi
+if [ -z "$project" ] && [ -s "$sdir/current-project" ]; then
+	last=$(head -n1 "$sdir/current-project")
+	if jq -e --arg a "$agent" --arg p "$last" '.agents[$a].projects[$p]' "$CONFIG" >/dev/null; then project=$last; fi
+fi
 project=${project:-$(cfg '.agents[$a].defaultProject // (.agents[$a].projects // {} | keys[0]) // empty')}
-[ -n "$project" ] || die "agent '$agent' has no projects in $CONFIG"
-[ "$(jq -r --arg a "$agent" --arg p "$project" '.agents[$a].projects[$p] != null' "$CONFIG")" = true ] ||
-	die "project '$project' is not configured for agent '$agent' (configured: $(cfg '.agents[$a].projects // {} | keys | join(", ")'))"
-[[ $project =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "project id '$project' is not a safe name"
+if [ -n "$project" ]; then
+	[ "$(jq -r --arg a "$agent" --arg p "$project" '.agents[$a].projects[$p] != null' "$CONFIG")" = true ] ||
+		die "project '$project' is not configured for agent '$agent' (configured: $(cfg '.agents[$a].projects // {} | keys | join(", ")'))"
+	[[ $project =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "project id '$project' is not a safe name"
+elif [ "$cmd" = use ]; then die "use needs a configured project"; fi
 
 profile=$(cfg '.agents[$a].profile // $a')
 name=$(cfg '.agents[$a].name // $a')
 template=$(cfg '.agents[$a].template // $a')
 model=$(cfg '.agents[$a].model // empty')
 thinking=$(cfg '.agents[$a].thinking // empty')
-pdir=$(expand "$(jq -r --arg a "$agent" --arg p "$project" '.agents[$a].projects[$p].path' "$CONFIG")")
+pdir=$(expand "$(jq -r --arg a "$agent" --arg p "$project" '.agents[$a].projects[$p].path // .agents[$a].cwd // empty' "$CONFIG")")
+if [ -z "$pdir" ]; then
+	pdir="$sdir/workspace"
+	mkdir -p "$pdir"
+fi
 library_root=$(absolute "$(jq -r '.library // "~/Agents"' "$CONFIG")")
 library_dir="$library_root/$(cfg '.agents[$a].folder // .agents[$a].name // $a')"
 agent_dir="$HOME/.omp/profiles/$profile/agent"
 soul_file="$library_dir/SOUL.md"
 soul_template="$SHARE/agents/$template/SOUL.md"
-pointer="$sdir/$project.json"
-lockfile="$sdir/$project.lock"
+pointer="$sdir/${project:-_general}.json"
+lockfile="$sdir/${project:-_general}.lock"
 
 # Pointer file: {sessionId, sessionFile, startedAt, history:[{sessionId, startedAt, endedAt}]}.
 # The omp-bots extension keeps sessionId/sessionFile current when the session
@@ -175,6 +196,10 @@ render_identity() {
 		$0 == "{{SOUL}}" { s = soul(); if (s != "") print fill(s); next }
 		{ print fill($0) }
 	' "$tpl" > "$tmp"
+	if jq -e --arg a "$agent" '.agents[$a].instructions | length > 0' "$CONFIG" >/dev/null; then
+		printf '\n' >> "$tmp"
+		cfg '.agents[$a].instructions' >> "$tmp"
+	fi
 	if ! cmp -s "$tmp" "$out" 2>/dev/null; then mv "$tmp" "$out"; else rm -f "$tmp"; fi
 }
 
@@ -193,8 +218,8 @@ status)
 	if [ $json = 1 ]; then status_json; else status_json | jq -r '"\(.name) [\(.agent)/\(.project)] \(if .running then "running" elif .sessionLeased then "session open elsewhere" else "not running" end); session \(.sessionId // "none")"'; fi
 	exit 0 ;;
 projects)
-	if [ $json = 1 ]; then jq --arg a "$agent" --arg cur "$project" '.agents[$a].projects | to_entries | map({id:.key, path:.value.path, gitlab:(.value.gitlab // null), current:(.key==$cur)})' "$CONFIG"
-	else jq -r --arg a "$agent" --arg cur "$project" '.agents[$a].projects | to_entries[] | "\(if .key==$cur then "*" else " " end) \(.key)\t\(.value.path)"' "$CONFIG"; fi
+	if [ $json = 1 ]; then jq --arg a "$agent" --arg cur "$project" '.agents[$a].projects // {} | to_entries | map({id:.key, path:.value.path, gitlab:(.value.gitlab // null), current:(.key==$cur)})' "$CONFIG"
+	else jq -r --arg a "$agent" --arg cur "$project" '.agents[$a].projects // {} | to_entries[] | "\(if .key==$cur then "*" else " " end) \(.key)\t\(.value.path)"' "$CONFIG"; fi
 	exit 0 ;;
 sessions)
 	if [ ! -f "$pointer" ]; then [ $json = 1 ] && echo '[]'; exit 0; fi
@@ -300,6 +325,18 @@ done < <(cfg '.agents[$a].env // {} | to_entries[] | "\(.key)\t\(.value)"')
 export OMP_BOTS_AGENT="$agent" OMP_BOTS_AGENT_NAME="$name" OMP_BOTS_PROJECT="$project" OMP_BOTS_POINTER="$pointer" OMP_BOTS_CONFIG="$CONFIG"
 
 args=(--profile "$profile" --cwd "$pdir")
+preset=$(cfg '.agents[$a].preset // empty')
+if [ -n "$preset" ] && [ "$preset" != autonomous ]; then
+	[ -f "$agent_dir/extensions/omp-bots/package.json" ] || die "missing bot policy extension; rerun install.sh before launching"
+	# OMP injects report_issue after the extension selects tools unless disabled.
+	export PI_AUTO_QA=0
+fi
+if [ "$(cfg '.agents[$a].settings != null')" = true ]; then
+	overlay=$(mktemp "$sdir/.settings.XXXXXX")
+	cfg '.agents[$a].settings' > "$overlay"
+	mv "$overlay" "$sdir/settings.yml"
+	args+=(--config "$sdir/settings.yml")
+fi
 [ -n "$model" ] && args+=(--model "$model")
 [ -n "$thinking" ] && args+=(--thinking "$thinking")
 if [ -n "$restore" ]; then args+=(--restore "$restore")

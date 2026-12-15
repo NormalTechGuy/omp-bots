@@ -17,10 +17,12 @@
 -- agent; the launcher on the host picks the project.
 
 local HOME = tern.getenv("HOME") or ""
-local CONFIG_PATH = (tern.getenv("XDG_CONFIG_HOME") or (HOME .. "/.config")) .. "/omp-bots/config.json"
+local CONFIG_PATH = tern.getenv("OMP_BOTS_CONFIG") or (tern.getenv("XDG_CONFIG_HOME") or (HOME .. "/.config")) .. "/omp-bots/config.json"
 local STATE_ROOT = (tern.getenv("XDG_STATE_HOME") or (HOME .. "/.local/state")) .. "/omp-bots"
 local LAUNCHER_LOCAL = HOME .. "/.local/bin/omp-bots"
-local LAUNCHER_CMD = "omp-bots" -- resolved by the host's login shell, wherever the pane opens
+-- Tern's login shell can start with a system-only PATH. Resolve on the
+-- selected host, never against the phone's or another client machine's HOME.
+local LAUNCHER_CMD = 'env PATH="$HOME/.local/bin:$PATH" omp-bots'
 local LAUNCH_GRACE_S = 20
 
 -- `name` is what Tern shows for the agent (button, palette, toasts): its
@@ -71,7 +73,7 @@ local function load_agents(): { AgentCfg }
 	local cfg = read_config()
 	if cfg and type(cfg.agents) == "table" then
 		for id, a in cfg.agents do
-			if type(id) == "string" and string.match(id, "^[a-z][a-z0-9%-]*$") then
+			if not a.archived and type(id) == "string" and string.match(id, "^[a-z][a-z0-9%-]*$") then
 				local projects = {}
 				for p, _ in (a.projects or {}) do
 					table.insert(projects, p)
@@ -88,10 +90,10 @@ local function load_agents(): { AgentCfg }
 			end
 		end
 	end
-	if #list == 0 then
+	if not cfg then
 		list = packaged_agents()
 	end
-	if #list == 0 then
+	if not cfg and #list == 0 then
 		list = { { id = "pm", name = "PM", keys = { "ctrl+alt+p" }, projects = {}, defaultProject = nil } }
 	end
 	table.sort(list, function(x, y)
@@ -122,7 +124,7 @@ local function current_project(cx, a: AgentCfg): string?
 	local ok, text = pcall(tern.fs.read, STATE_ROOT .. "/" .. a.id .. "/current-project", 4096)
 	if ok then
 		local p = string.match(text, "^%s*([%w%._%-]+)")
-		if p then
+		if p and table.find(a.projects, p) then
 			return p
 		end
 	end
@@ -131,7 +133,7 @@ end
 
 local function launch_command(a: AgentCfg, project: string?, extra: string?): string
 	local c = LAUNCHER_CMD .. " run --agent " .. a.id
-	if project then
+	if project and project:match("^[%w][%w%._%-]*$") then
 		c ..= " --project " .. project
 	end
 	return c .. (extra or "")
@@ -414,6 +416,40 @@ local function agent_by_id(id: string): AgentCfg?
 	end
 	return nil
 end
+
+tern.command({
+	id = "manage",
+	title = "Manage bots",
+	icon = "brain",
+	run = function(cx)
+		if not cx:new_block("omp-bots.manager", {}, "tab") then
+			cx:toast("error", "Bot Manager unavailable", "Install or reload omp-bots on the connected host.")
+		end
+	end,
+})
+tern.chrome.widget("bot-manager-panel", {
+	name = "Bots",
+	description = "Create, edit and open bots on the connected host",
+	icon = "brain",
+	render = function()
+		return { text = "Bots", command = "plugin.omp-bots.manage" }
+	end,
+})
+
+-- The host block routes the tap to the window that sent it, including iOS.
+-- Never use a local project pointer or a packaged catalog for a remote host.
+tern.route.link(function(link, cx)
+	local id = string.match(link.url, "^omp%-bots://launch/([a-z][a-z0-9%-]*)$")
+	if not id then return nil end
+	local a = { id = id, name = id, projects = {} }
+	if is_local(cx) then
+		for _, item in load_agents() do
+			if item.id == id then a = item; break end
+		end
+	end
+	open(cx, a, nil)
+	return { handled = true }
+end)
 
 tern.on("widget_action", function(ev, cx)
 	local id = string.match(ev.widget, "([^/]+)$") or ev.widget

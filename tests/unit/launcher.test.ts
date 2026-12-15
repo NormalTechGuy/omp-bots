@@ -248,7 +248,7 @@ describe("omp-bots tern-plugin", () => {
 		expect(res.status).toBe(0);
 		const dest = path.join(fx.root, "phone", "omp-bots");
 		expect(res.stdout.trim()).toBe(dest);
-		for (const f of ["plugin.toml", "window.luau"]) {
+		for (const f of ["plugin.toml", "window.luau", "host.luau"]) {
 			expect(fs.readFileSync(path.join(dest, f), "utf8")).toBe(fs.readFileSync(path.join(REPO, "tern-plugin", f), "utf8"));
 		}
 		const agents = fs.readFileSync(path.join(dest, "agents.luau"), "utf8");

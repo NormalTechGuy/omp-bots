@@ -53,6 +53,47 @@ Files it replaces are backed up under `~/.local/state/omp-bots/backups/<timestam
 Then place the button: Tern palette → **Edit widgets…** → add the agent (for example **PM**). Tern
 lets plugins offer widgets, but only you place them.
 
+## Create and manage bots
+
+Open **`/bots`** in OMP, run **`omp-bots bots`** in a shell, or choose **New Bot Manager
+block** in Tern on the connected host. To see **Bot Manager** in the New Block chooser,
+select **Settings → General → Tabs and splits → Ask every time**. On desktop, add **Bots** in **Edit widgets…** for
+one-click access. Existing individual bot buttons remain available. The manager reads the
+host when opened or refreshed, including on iOS; reload the window plugin to refresh individual
+shortcuts after changing the catalog. On iOS install the window plugin as described below for
+launching bots from the block.
+
+- Choose **New bot** (`/bots new` or `omp-bots new`). **AI interview** sends your answers to
+  the host's default OMP model without tools or a saved session. **Manual setup** needs no
+  model. Review the draft and edit any section before saving. Give the bot a permanent ID
+  such as `editor` and a display name. A project is optional: without one, it uses its own
+  workspace under the state directory unless you choose a working directory.
+- Open a bot's settings (`/bots edit editor` or `omp-bots edit editor`) to change its
+  personality, model, tools, worker models, integrations, memory and workspace. Advanced
+  object fields accept JSON. Browse models from the host (the bot's profile when editing)
+  or enter a provider/model ID. For a trusted new bot that needs custom providers, turn on
+  **Models → Link host models.yml** before saving. This shares the default profile's live
+  provider file, including any credentials in it. Copies and templates never inherit this link.
+  Empty overrides inherit the profile. Environment changes are
+  merged; `null` removes a key. Existing values aren't shown. Treat the host and everyone
+  who can access the manager pane as trusted; don't enter secrets in a shared pane.
+- **Duplicate** makes an independent draft. **Save as template** makes a reusable definition
+  available under **New bot**. Put reusable personality and instructions in the role field,
+  not private SOUL. Neither path copies private SOUL, projects, environment, credentials,
+  conversations or memory. A new profile can use the host's existing login broker by link;
+  otherwise log in with `omp --profile ID`. The library's `_shared` notes are still shared.
+- **Launch / resume** opens the current conversation. **Archive** hides the bot without
+  interrupting it or erasing history. Use **Archived bots** to restore it. Changes take
+  effect on next launch. Conflicting saves require reopening the draft. Replaced files
+  are backed up under the state directory's `backups/` folder.
+
+Tool presets apply to model tool calls through the bot extension, **not** an OS sandbox.
+Conversation removes tools; read-only allows read, grep, glob and brain search/recall;
+assisted asks before each call and refuses without an interactive UI; autonomous leaves
+OMP's native tools available; custom allows only the listed tool names. Shell, evaluation,
+MCP and delegation can each provide broad access. These controls don't disable background
+indexing or note-taking. Configure those separately.
+
 ## Configure
 
 `~/.config/omp-bots/config.json` is yours; the installer never overwrites it.
@@ -148,7 +189,7 @@ login`), and set the same `GLAB_CONFIG_DIR` under the agent's `env`. `omp-bots d
   host. It writes a copy of the plugin to `DIR/omp-bots` with your agents' labels, shortcuts and
   project names (no paths) in `agents.luau`, since Tern there cannot read the host's config. Copy
   that folder into Tern's plugins folder there (iPhone: Files › On My iPhone › Tern › Plugins)
-  and reload plugins. The button then opens the agent on the host.
+  and reload plugins. The plugin then opens the agent on the host.
 
 From any shell:
 

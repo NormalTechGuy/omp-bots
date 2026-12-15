@@ -15,9 +15,23 @@ export interface BotsConfig {
 	library?: string;
 	defaultAgent?: string;
 	agents: Record<string, AgentConfig>;
+	templates?: Record<string, AgentConfig>;
 }
 
 export interface AgentConfig {
+	archived?: boolean;
+	cwd?: string;
+	/** Reusable instructions. Private additions live in the individual SOUL file. */
+	instructions?: string;
+	preset?: "conversation" | "read-only" | "assisted" | "autonomous" | "custom";
+	tools?: string[];
+	/** OMP launch overlay, separate from the owner's profile settings. */
+	settings?: {
+		modelRoles?: Record<string, string>;
+		skills?: { enabled?: boolean; includeSkills?: string[] };
+		mcp?: { enableProjectConfig?: boolean; allowedServers?: string[] };
+		task?: { isolation?: { enabled?: boolean }; maxConcurrency?: number };
+	};
 	/** Display name, e.g. "PM". */
 	name: string;
 	/** omp profile name (default: the agent id). */

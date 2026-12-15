@@ -23,6 +23,8 @@ import { commitLibrary } from "../library/git";
 import { Library, sha256 } from "../library/notes";
 import { MemoryStore, renderMemory } from "../memory/store";
 import { Observer } from "../observer/runner";
+import { registerBots } from "../manager/terminal";
+import { allowedTools } from "../manager/policy";
 import { foldDigest, handoffText } from "./handoff";
 import { buildRulesBlock } from "./rules";
 import { writePointer } from "./pointer";
@@ -178,6 +180,8 @@ function recallImages(images: readonly ImageBlock[], blobsDir: string): Recalled
 
 export default function ompBots(pi: ExtensionAPI) {
 	pi.setLabel("omp-bots");
+	registerBots(pi);
+	let policy: Pick<Identity["agent"], "preset" | "tools"> | undefined;
 	const z = pi.zod;
 	let rt: Runtime | undefined;
 	let failed: string | undefined;
@@ -185,6 +189,11 @@ export default function ompBots(pi: ExtensionAPI) {
 
 	// ---- workers never write memory -------------------------------------------------
 	pi.on("tool_call", async (event, ctx) => {
+		const allowed = allowedTools(policy);
+		if (allowed && !allowed.includes(event.toolName)) return { block: true, reason: "This bot's tool allowlist excludes this action." };
+		if (policy?.preset === "assisted" && (!ctx.hasUI || !(await ctx.ui.confirm(`Allow ${event.toolName}?`, JSON.stringify(event.input, null, 2))))) {
+			return { block: true, reason: "This bot requires approval for each tool call." };
+		}
 		if (ctx.agent.kind !== "sub") return;
 		let name = event.toolName;
 		const input: unknown = event.input;
@@ -319,6 +328,17 @@ export default function ompBots(pi: ExtensionAPI) {
 	}
 
 	async function onSession(ctx: ExtensionContext) {
+		// Resolve before memory initialization so a failed index cannot remove restrictions.
+		const launched = process.env.OMP_BOTS_AGENT;
+		if (launched) policy = { preset: "conversation" };
+		const agents = loadConfig()?.agents;
+		if (agents) {
+			const profile = profileOf(ctx);
+			const id = launched || Object.keys(agents).find(key => (agents[key]?.profile ?? key) === profile);
+			if (id && agents[id]) policy = agents[id];
+		}
+		const allowed = allowedTools(policy);
+		if (allowed) await pi.setActiveTools(pi.getActiveTools().filter(t => allowed.includes(t)));
 		if (ctx.agent.kind === "sub") {
 			// Workers keep omp's defaults; hide the agent's own tools from them.
 			const active = pi.getActiveTools().filter(t => !BRAIN_TOOLS.includes(t));
@@ -331,7 +351,7 @@ export default function ompBots(pi: ExtensionAPI) {
 			return;
 		}
 		syncPointer(ctx);
-		// Named as Tern shows the agent (its label), so an agent and its trial successor differ.
+		// Named as Tern shows the agent (and its label), so an agent and its trial successor differ.
 		// A conversation copied from another agent arrives with that agent's name; replace it.
 		const label = [r.id.agent.tern?.label ?? r.id.agent.name, r.id.projectId].filter(Boolean).join(" · ");
 		const copied = [r.id.agent.name, r.id.projectId].filter(Boolean).join(" · ");
