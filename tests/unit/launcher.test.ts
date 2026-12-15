@@ -31,6 +31,18 @@ describe("omp-bots status", () => {
 		expect(fx.ompCalls()).toEqual([]);
 	});
 
+	test("an empty catalog directs scripts to Bot Manager without prompting or launching OMP", () => {
+		fx = makeFixture();
+		fs.writeFileSync(fx.config, JSON.stringify({ version: 1, agents: {} }));
+		for (const args of [[], ["status", "--json"], ["run"]]) {
+			const res = launcher(fx, args);
+			expect(res.status).toBe(1);
+			expect(res.stderr).toContain("omp-bots bots");
+			expect(res.stdout).toBe("");
+		}
+		expect(fx.ompCalls()).toEqual([]);
+	});
+
 	test("fails clearly without a config", () => {
 		fx = makeFixture({ withConfig: false });
 		const res = launcher(fx, ["status", "--json"]);

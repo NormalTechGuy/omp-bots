@@ -40,9 +40,12 @@ bots|new|edit|manager-api)
 esac
 need jq
 need flock
-[ -f "$CONFIG" ] || die "no config at $CONFIG (run install.sh, or copy config.example.json there)"
+[ -f "$CONFIG" ] || die "no config at $CONFIG (run install.sh or use 'omp-bots bots' to create your first bot)"
 jq -e '.agents | type == "object"' "$CONFIG" >/dev/null 2>&1 || die "$CONFIG is not valid JSON with an \"agents\" object"
 
+if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ] && jq -e '.agents == {}' "$CONFIG" >/dev/null; then
+	exec "$0" bots
+fi
 cmd=run
 case "${1:-}" in run|status|sessions|projects|use|render|doctor|tern-plugin) cmd=$1; shift ;; esac
 
@@ -98,7 +101,7 @@ fi
 
 cfg() { jq -r --arg a "$agent" "$1" "$CONFIG"; }
 agent=${agent:-$(jq -r '.defaultAgent as $d | .agents | with_entries(select(.value.archived != true)) | if .[$d // ""] then $d else keys[0] // empty end' "$CONFIG")}
-[ -n "$agent" ] || die "no agents configured in $CONFIG"
+[ -n "$agent" ] || die "no active bots in $CONFIG; run 'omp-bots bots' to create or restore one"
 [ "$(cfg '.agents[$a] != null')" = true ] || die "agent '$agent' is not in $CONFIG"
 [[ $agent =~ ^[a-z][a-z0-9-]*$ ]] || die "agent id '$agent' must match ^[a-z][a-z0-9-]*$"
 if [ "$cmd" = run ] && [ "$(cfg '.agents[$a].archived')" = true ]; then die "agent '$agent' is archived; restore it in omp-bots bots"; fi

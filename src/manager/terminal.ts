@@ -37,7 +37,12 @@ async function change(ui: Panel, field: Field, profile?: string) {
 }
 
 async function create(ui: Panel): Promise<Draft | undefined> {
-	const mode = await ui.pick("Create a bot", ["AI interview", "Manual setup", "From template", "Duplicate a bot"]);
+	const { templates, bots } = await request({ op: "list" });
+	const active = bots!.filter(b => !b.archived);
+	const options = ["AI interview", "Manual setup"];
+	if (templates!.length) options.push("From template");
+	if (active.length) options.push("Duplicate a bot");
+	const mode = await ui.pick("Create a bot", options);
 	if (!mode) return;
 	if (mode === "AI interview") {
 		const messages: Message[] = [];
@@ -54,10 +59,8 @@ async function create(ui: Panel): Promise<Draft | undefined> {
 		}
 	}
 	if (mode !== "Manual setup") {
-		const { templates, bots } = await request({ op: "list" });
 		const template = mode === "From template";
-		const items = template ? templates! : bots!.filter(b => !b.archived);
-		if (!items.length) { ui.note(template ? "Use Save as template on a bot first." : "Create a bot first."); return; }
+		const items = template ? templates! : active;
 		const labels = items.map(x => `${x.name} · ${x.id}`);
 		const choice = await ui.pick(mode, labels);
 		if (!choice) return;

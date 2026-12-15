@@ -29,20 +29,29 @@ describe("install.sh --dry-run", () => {
 	test("prints the plan for a fresh home and changes nothing", () => {
 		fx = makeFixture({ withConfig: false });
 		const before = snapshot(fx.root);
-		const res = install(["--dry-run"]);
+		const res = install(["--dry-run", "--no-broker"]);
 		expect(res.stderr).toBe("");
 		expect(res.status).toBe(0);
 		expect(res.stdout).toContain("would run: rsync -a --delete");
-		expect(res.stdout).toContain(`would run: install -m 600 ${path.join(REPO, "config.example.json")} ${path.join(fx.home, ".config", "omp-bots", "config.json")}`);
-		const adir = path.join(fx.home, ".omp", "profiles", "pm", "agent");
-		expect(res.stdout).toContain(`would write ${adir}/config.yml from agents/pm/config.yml`);
-		expect(res.stdout).toContain(`would create ${adir}/PERSONALITY.md`);
-		expect(res.stdout).toContain(`would create ${adir}/skills/pm-gitlab/SKILL.md`);
-		expect(res.stdout).toContain(`would run: ln -sfn ${path.join(fx.home, ".local", "share", "omp-bots")} ${adir}/extensions/omp-bots`);
-		expect(res.stdout).toContain(`library: ${path.join(fx.home, "Agents", "PM")}`);
+		expect(res.stdout).toContain("would open Bot Manager");
+		expect(res.stdout).not.toContain("omp profile");
+		expect(res.stdout).not.toContain("library:");
+		expect(res.stdout).not.toContain("fetch-reranker.sh");
 		expect(res.stdout).toContain("dry run finished; nothing was changed");
 		expect(snapshot(fx.root)).toEqual(before);
 		expect(fx.ompCalls()).toEqual([]);
+	});
+
+	test("an empty installation can be updated without opening setup or inventing a requested bot", () => {
+		fx = makeFixture();
+		fs.writeFileSync(fx.config, JSON.stringify({ version: 1, agents: {} }));
+		const before = snapshot(fx.root);
+		const update = install(["--dry-run", "--no-broker", "--no-tern"]);
+		expect(update.status).toBe(0);
+		expect(update.stdout).toContain("application files");
+		expect(update.stdout).not.toContain("would open Bot Manager");
+		expect(install(["--dry-run", "--agent", "pm"]).status).toBe(1);
+		expect(snapshot(fx.root)).toEqual(before);
 	});
 
 	test("with an existing profile, plans only to add missing settings and does not ask omp", () => {

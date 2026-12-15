@@ -11,7 +11,7 @@ any shell with `omp-bots`. Clicking again never starts a second copy and never i
 ## Requirements
 
 - `omp` 19.4.7 or later, logged in under your default profile
-- Bun, `jq`, `flock`, `uuidgen`, `git`, `rsync`, `curl`
+- Bash, `jq`, `flock`, `uuidgen`, `git`, `rsync`, `curl`. A standalone Bun installation is optional if your OMP binary includes Bun.
 - systemd user services, for the loopback auth broker (optional: `--no-broker`)
 - Tern, for the button (optional)
 - `glab`, for GitLab work (optional)
@@ -24,11 +24,26 @@ git clone https://github.com/NormalTechGuy/omp-bots ~/Projects/omp-bots && cd ~/
 ./install.sh
 ```
 
+A fresh install starts with **zero bots**. In a terminal, Bot Manager opens automatically.
+Choose **New bot → AI interview** to describe what you want, or **Manual setup** to fill
+in the details yourself. No project is required. Review the draft and choose **Save bot**
+to create the profile. The first bot you save becomes the default.
+
+You can also close the manager without creating anything. Run `~/.local/bin/omp-bots bots`
+to return, or use `/bots` in a new OMP session. If `~/.local/bin` is on your `PATH`,
+`omp-bots` alone opens the manager while the list is empty and launches your default
+bot once you have one.
+
+Use `./install.sh --no-setup` to skip the menu. Updates, dry runs and non-interactive
+installs never prompt. Without systemd user services, use `--no-broker` and sign in
+with `omp --profile ID` after saving your bot. Tern is optional (`--no-tern`).
+
 `install.sh` is safe to rerun. It:
 
 - copies the application to `~/.local/share/omp-bots` and links `~/.local/bin/omp-bots`, and
   installs its runtime dependencies there (with Bun, or omp's own Bun when `bun` is not on PATH);
-- writes `~/.config/omp-bots/config.json` from `config.example.json` only if you have none;
+- creates an empty `~/.config/omp-bots/config.json` only if you have none. `config.example.json`
+  is a reference for configuring a project manager by hand, not an installed bot;
 - for every agent in the config (or only those named with `--agent <id>`, repeatable), creates the
   omp profile `~/.omp/profiles/<profile>`, installs its personality, worker roles and playbooks
   from `agents/<template>/`, links the omp-bots extension into the profile
@@ -46,11 +61,11 @@ git clone https://github.com/NormalTechGuy/omp-bots ~/Projects/omp-bots && cd ~/
   reranker's ONNX runtime (~300 MB) and, unless every such agent names its own `modelDir`,
   downloads its model (~195 MB, checked against pinned hashes; a file that does not match is set
   aside in `.rejected/`) to `~/.local/share/omp-bots/models/hs-rerank-1`;
-- ends with `omp-bots doctor`.
+- runs `omp-bots doctor` for each configured bot it sets up.
 
 Files it replaces are backed up under `~/.local/state/omp-bots/backups/<timestamp>/`.
 
-Then place the button: Tern palette → **Edit widgets…** → add the agent (for example **PM**). Tern
+To add a shortcut: Tern palette → **Edit widgets…** → add **Bots** or a bot you've created. Tern
 lets plugins offer widgets, but only you place them.
 
 ## Create and manage bots

@@ -6,6 +6,7 @@
 #   ./install.sh                 launcher, profiles, identity, extension, auth broker, Tern plugin
 #   ./install.sh --agent pm      set up only this agent's profile (repeatable; default: every agent in the config)
 #   ./install.sh --no-tern       skip the Tern plugin
+#   ./install.sh --no-setup      don't open Bot Manager after a fresh interactive install
 #   ./install.sh --no-broker     skip the loopback auth broker (then log in under each profile yourself)
 #   ./install.sh --reranker      also install the reranker for brain_search (ONNX runtime ~300 MB, model ~195 MB);
 #                                implied when an agent in the config sets "brain": {"rerank": ...}
@@ -25,11 +26,12 @@ LEGACY_BROKER_UNIT=omp-pm-auth-broker.service
 STAMP=$(date +%Y%m%d-%H%M%S)
 BACKUP=$STATE/backups/$STAMP
 
-with_tern=1 with_broker=1 with_reranker=0 dry=0
+with_tern=1 with_broker=1 with_reranker=0 dry=0 setup=1
 only=()
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--no-tern) with_tern=0; shift ;;
+	--no-setup) setup=0; shift ;;
 	--no-broker) with_broker=0; shift ;;
 	--reranker) with_reranker=1; shift ;;
 	--dry-run) dry=1; shift ;;
@@ -115,9 +117,9 @@ add_missing_settings() {
 [ $dry = 1 ] && say "dry run: nothing below is changed"
 
 # ---- plan: everything below up to "application files" only reads -------------------------------
-# The config the agents come from: the existing one, or the example a fresh install would copy.
+# A fresh install has no bots until the owner saves one.
 plan_config=$CONFIG
-[ -f "$CONFIG" ] || plan_config=$REPO/config.example.json
+if [ -f "$CONFIG" ]; then setup=0; else plan_config=$REPO/config.default.json; fi
 jq -e '.agents | type == "object"' "$plan_config" >/dev/null 2>&1 || { echo "$plan_config is not valid JSON with an \"agents\" object" >&2; exit 1; }
 mapfile -t configured < <(jq -r '.agents | keys[]' "$plan_config")
 
@@ -143,12 +145,15 @@ else
 	for a in "${configured[@]}"; do [ -z "${bad_agent[$a]:-}" ] || warn "agent '$a' skipped until its search options are fixed"; done
 	only=("${valid[@]}")
 fi
-[ ${#only[@]} -gt 0 ] || { echo "no agent in $plan_config can be set up (see above); nothing was changed" >&2; exit 1; }
+if [ ${#configured[@]} -gt 0 ] && [ ${#only[@]} -eq 0 ]; then
+	echo "no agent in $plan_config can be set up (see above); nothing was changed" >&2
+	exit 1
+fi
 
 # Shared dependencies serve every valid agent of this installation, selected or not (never a skipped
 # one): the reranker's runtime when one turns it on, the managed model when one of those has no
 # modelDir of its own; --reranker asks for both.
-valid_json=$(printf '%s\n' "${valid[@]}" | jq -R . | jq -sc .)
+valid_json=$(jq -cn '$ARGS.positional' --args "${valid[@]}")
 needs=$(jq -r --argjson v "$valid_json" '[.agents | to_entries[] | select(.key as $k | $v | index($k)) | (.value.brain // {}) | (.rerank // false)]
 	| "\(map(. == true or type == "object") | any) \(map(. == true or (type == "object" and (has("modelDir") | not))) | any)"' "$plan_config") ||
 	{ echo "could not read the search options in $plan_config" >&2; exit 1; }
@@ -173,8 +178,8 @@ say "configuration -> $CONFIG (kept if present)"
 act mkdir -p "$(dirname "$CONFIG")"
 act chmod 700 "$(dirname "$CONFIG")"
 if [ ! -f "$CONFIG" ]; then
-	act install -m 600 "$REPO/config.example.json" "$CONFIG"
-	note "new config from config.example.json; edit the agent's name, model and projects there"
+	act install -m 600 "$plan_config" "$CONFIG"
+	note "empty bot list; no bot profiles or projects will be created"
 fi
 
 # Dependencies of the installed copy: chrono-node (time-aware search) always; the ONNX runtime and
@@ -248,8 +253,8 @@ done
 
 if [ $with_broker = 1 ]; then
 	say "auth broker (loopback $BROKER_ADDR)"
-	if ! command -v systemctl >/dev/null 2>&1; then
-		warn "systemctl not found; start the broker yourself: omp auth-broker serve --bind $BROKER_ADDR"
+	if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+		warn "no systemd user session; start the broker with 'omp auth-broker serve --bind $BROKER_ADDR' or log in separately with 'omp --profile ID'"
 	elif systemctl --user is-active --quiet "$LEGACY_BROKER_UNIT" 2>/dev/null; then
 		note "$LEGACY_BROKER_UNIT is already serving $BROKER_ADDR; reusing it instead of installing a second broker on the same port"
 	else
@@ -272,10 +277,23 @@ if [ $with_tern = 1 ] && command -v tern >/dev/null 2>&1; then
 	# so an update (this script) reloads it in every window.
 	if [ $dry = 1 ]; then act tern plugin link "$SHARE/tern-plugin"
 	else tern plugin link "$SHARE/tern-plugin" | sed 's/^/    /'; fi
-	note "place the button: Tern palette > Edit widgets... > the agent's name (or see README)"
+	note "open Bot Manager from the Tern palette or add Bots in Edit widgets..."
 fi
 
 [ -d "$BACKUP" ] && say "backups of replaced files: $BACKUP"
+if [ ${#configured[@]} -eq 0 ]; then
+	if [ $dry = 1 ]; then
+		[ $setup = 0 ] || note "would open Bot Manager in an interactive terminal"
+	else
+		say "Bot Manager is ready"
+		note "Choose New bot, then AI interview or Manual setup. No project required."
+		note "Open later: $BIN_DIR/omp-bots bots or /bots in a new OMP session."
+		if [ $setup = 1 ] && [ -t 0 ] && [ -t 1 ]; then
+			exec "$BIN_DIR/omp-bots" bots
+		fi
+		exit 0
+	fi
+fi
 if [ $dry = 1 ]; then say "dry run finished; nothing was changed"; exit 0; fi
 say "check"
 for agent in "${only[@]}"; do OMP_BOTS_CONFIG="$CONFIG" "$BIN_DIR/omp-bots" doctor --agent "$agent" || true; done
