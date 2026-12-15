@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type Fixture, launcher, makeFixture, REPO } from "./launcher-fixture";
+import { type Fixture, LAUNCHER, launcher, makeFixture, REPO } from "./launcher-fixture";
 import { createChat } from "../../src/sessions/registry";
 
 let fx: Fixture;
@@ -51,7 +51,78 @@ describe("omp-bots status", () => {
 	});
 });
 
+describe("omp-bots doctor", () => {
+	beforeEach(() => {
+		fx = makeFixture();
+		const cfg = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+		delete cfg.agents.pm.env;
+		fs.writeFileSync(fx.config, JSON.stringify(cfg));
+		fs.mkdirSync(path.join(fx.library, "PM"), { recursive: true });
+		const extensions = path.join(fx.home, ".omp/profiles/pm-test/agent/extensions");
+		fs.mkdirSync(extensions, { recursive: true });
+		fs.symlinkSync(REPO, path.join(extensions, "omp-bots"));
+	});
+
+	test("a healthy profile needs neither a first session nor a brain index", () => {
+		const res = launcher(fx, ["doctor"], { OMP_BOTS_SHARE: REPO });
+		expect(res.status).toBe(0);
+		expect(res.stdout).toContain("brain index not built yet");
+		expect(res.stdout).toContain("running=false session=none");
+		expect(res.stdout.trim()).toMatch(/\d+ passed, 0 failed$/);
+	});
+
+	test("counts all failures and still reports session status after failed checks", () => {
+		const cfg = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+		cfg.agents.pm.brain = { temporal: "yes", rerank: -1 };
+		fs.writeFileSync(fx.config, JSON.stringify(cfg));
+		fs.rmdirSync(fx.projects.alpha);
+		const res = launcher(fx, ["doctor"], { OMP_BOTS_SHARE: REPO, OMP_BOTS_OMP: "/bin/false" });
+		expect(res.status).toBe(1);
+		expect(res.stdout).toContain("--version failed");
+		expect(res.stdout).toContain("brain.temporal must be");
+		expect(res.stdout).toContain("brain.rerank must be");
+		expect(res.stdout).toContain(`project dir missing: ${fx.projects.alpha}`);
+		expect(res.stdout).toContain("running=false session=none");
+		expect(res.stdout.trim()).toMatch(/\d+ passed, 4 failed$/);
+	});
+});
+
 describe("omp-bots run", () => {
+	test("with only archived bots, a bare terminal opens the manager but scripts never prompt", async () => {
+		fx = makeFixture();
+		const cfg = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+		cfg.agents.pm.archived = true;
+		fs.writeFileSync(fx.config, JSON.stringify(cfg));
+		const scripted = launcher(fx, []);
+		expect(scripted.status).toBe(1);
+		expect(scripted.stderr).toContain("no active bots");
+
+		let output = "";
+		let answered = false;
+		const child = Bun.spawn(["bash", LAUNCHER], {
+			env: fx.env({ OMP_BOTS_SHARE: REPO }),
+			cwd: fx.root,
+			timeout: 3000,
+			terminal: {
+				data(term, data) {
+					output += Buffer.from(data).toString();
+					if (!answered && output.includes("Enter to go back")) {
+						answered = true;
+						term.write("\r");
+					}
+				},
+			},
+		});
+		try {
+			expect(await child.exited).toBe(0);
+			expect(output).toContain("Bot Manager");
+			expect(output).toContain("Archived bots");
+			expect(fx.agentRuns()).toEqual([]);
+		} finally {
+			child.terminal!.close();
+		}
+	});
+
 	test("creates a pointer and reopens the same fixed session id on the next run", () => {
 		fx = makeFixture();
 		const first = launcher(fx, ["run", "--", "--verbose"]);

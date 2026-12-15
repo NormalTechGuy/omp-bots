@@ -145,6 +145,44 @@ test("custom provider sharing is explicit, rolls back if missing and does not fo
 	expect(fs.existsSync(path.join(fx.home, ".omp/profiles/second/agent/models.yml"))).toBe(false);
 });
 
+test("new profiles honour the installed broker preference even with a leftover token", () => {
+	fs.mkdirSync(path.join(fx.home, ".omp"));
+	fs.writeFileSync(path.join(fx.home, ".omp/auth-broker.token"), "");
+	fs.mkdirSync(fx.state, { recursive: true });
+	for (const [id, enabled] of [["standalone", false], ["connected", true]] as const) {
+		fs.writeFileSync(path.join(fx.state, ".broker-enabled"), enabled ? "1\n" : "0\n");
+		api({ op: "save", draft: fill(api({ op: "draft", mode: "new" }).draft!, { id, name: id }) });
+		const profile = path.join(fx.home, ".omp/profiles", id);
+		expect(fs.existsSync(path.join(profile, "auth-broker.token"))).toBe(enabled);
+		expect(fs.readFileSync(path.join(profile, "agent/config.yml"), "utf8").includes("broker:")).toBe(enabled);
+	}
+});
+
+test("model browsing and saving use the intended profile, not the host catalog", () => {
+	const omp = path.join(fx.root, "catalog");
+	fs.writeFileSync(omp, `#!/bin/sh
+set -eu
+test "$1" = --profile && test "$3" = models || exit 1
+if test -L "$HOME/.omp/profiles/$2/agent/models.yml"; then
+	echo '{"models":[{"selector":"studio/editor"}]}'
+else
+	echo '{"models":[]}'
+fi
+`, { mode: 0o755 });
+	const env = { OMP_BOTS_OMP: omp };
+	fs.mkdirSync(path.join(fx.home, ".omp/agent"), { recursive: true });
+	fs.writeFileSync(path.join(fx.home, ".omp/agent/models.yml"), "providers: {}\n");
+	expect(api({ op: "models" }, env).models).toEqual([]);
+	expect(api({ op: "models", linkModels: true }, env).models).toEqual(["studio/editor"]);
+	const draft = fill(api({ op: "draft", mode: "new" }).draft!, { id: "editor", name: "Editor", model: "studio/editor" });
+	expect(() => api({ op: "save", draft }, env)).toThrow("Model unavailable");
+	expect(fs.readdirSync(path.join(fx.home, ".omp/profiles"))).toEqual([]);
+	expect(fs.existsSync(fx.config)).toBe(false);
+	api({ op: "save", draft: fill(draft, { linkModels: "on" }) }, env);
+	expect(api({ op: "models", source: "editor" }, env).models).toEqual(["studio/editor"]);
+	expect(fs.readdirSync(path.join(fx.home, ".omp/profiles"))).toEqual(["editor"]);
+});
+
 test("new IDs cannot occupy manager storage or widget names", () => {
 	const draft = api({ op: "draft", mode: "new" }).draft!;
 	for (const id of ["backups", "bot-manager-panel"]) {
@@ -274,6 +312,23 @@ test("project selection binds new sessions to a valid workspace and resumes inde
 	expect(menu({ page: "resume", agent: "writer" }).launch?.id).toBe(beta.id);
 	expect(run(["use", "alpha", "--agent", "writer"]).status).toBe(0);
 	expect(menu({ page: "resume", agent: "writer" }).launch?.id).toBe(alpha.id);
+});
+
+test("project removal protects active and archived sessions but permits unused projects and folder changes", () => {
+	create();
+	const edit = (projects: Record<string, { path: string }>) => fill(api({ op: "draft", mode: "edit", source: "writer" }).draft!, { projects: JSON.stringify(projects) });
+	api({ op: "save", draft: edit({ alpha: { path: fx.projects.alpha }, beta: { path: fx.projects.beta } }) });
+	const removal = edit({});
+	const list = { page: "sessions", agent: "writer" };
+	const chat = enter(choose(choose(choose(menu(list), "New session"), "alpha"), "Private"), "Keep me").launch!;
+	expect(() => api({ op: "save", draft: removal })).toThrow('Cannot remove project "alpha"');
+	choose(choose(choose(menu(list), "Keep me"), "Archive session"), "Confirm archive");
+	expect(() => api({ op: "save", draft: removal })).toThrow("archived");
+	api({ op: "save", draft: edit({ alpha: { path: fx.projects.beta } }) });
+	const restored = choose(choose(choose(menu(list), "Archived sessions"), "Keep me"), "Restore session");
+	expect(choose(choose(restored, "Keep me"), "Open session").launch?.id).toBe(chat.id);
+	expect(run(["run", "--agent", "writer", "--session", chat.id]).status).toBe(0);
+	expect(fx.agentRuns().at(-1)?.argv).toContain(fx.projects.beta);
 });
 
 test("restricted tool surfaces do not silently grant execution or delegation", () => {

@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { configPath, expandHome, homeDir, parseConfig, stateRoot } from "../core/config";
 import type { AgentConfig, BotsConfig } from "../core/types";
+import { sessions } from "../sessions/registry";
 import { chatMenu } from "./chat-menu";
 import { apply, fields, portable } from "./fields";
 import type { Draft, Message, Mode, Request, Result } from "./protocol";
@@ -65,6 +66,25 @@ function prepare(s: Snapshot, mode: Mode, source?: string) {
 	return { draft, agent, originalSoul };
 }
 
+// The picker and the real profile must see the same provider files and broker settings.
+function configureProfile(profile: string, linkModels: boolean) {
+	const adir = path.join(profile, "agent");
+	fs.mkdirSync(adir, { mode: 0o700 });
+	if (linkModels) {
+		const models = path.join(homeDir(), ".omp/agent/models.yml");
+		if (!fs.existsSync(models)) throw new Error("No host models.yml found. Turn off Link host models.yml or configure custom providers first.");
+		fs.symlinkSync(models, path.join(adir, "models.yml"));
+	}
+	let settings = fs.readFileSync(path.join(app, "agents/general/config.yml"), "utf8");
+	const token = path.join(homeDir(), ".omp/auth-broker.token");
+	if (read(path.join(stateRoot(), ".broker-enabled"))?.trim() !== "0" && fs.existsSync(token)) {
+		fs.symlinkSync(token, path.join(profile, "auth-broker.token"));
+		settings += "\nauth:\n  broker:\n    url: http://127.0.0.1:18765\n";
+	}
+	fs.writeFileSync(path.join(adir, "config.yml"), settings, { mode: 0o600 });
+	return adir;
+}
+
 /** Publish the registry last. Undo only files and directories created by this save. */
 function publish(s: Snapshot, id: string, bot?: { agent: AgentConfig; soul: string; originalSoul?: string; create: boolean; linkModels: boolean }) {
 	const text = JSON.stringify(s.config, null, 2) + "\n";
@@ -99,21 +119,9 @@ function publish(s: Snapshot, id: string, bot?: { agent: AgentConfig; soul: stri
 					fs.mkdirSync(dir, { mode: 0o700 });
 					undo.push(() => fs.rmSync(dir, { recursive: true }));
 				}
-				const adir = path.join(profile, "agent");
-				fs.mkdirSync(path.join(adir, "extensions"), { recursive: true, mode: 0o700 });
+				const adir = configureProfile(profile, bot.linkModels);
+				fs.mkdirSync(path.join(adir, "extensions"), { mode: 0o700 });
 				fs.symlinkSync(app, path.join(adir, "extensions/omp-bots"));
-				if (bot.linkModels) {
-					const models = path.join(homeDir(), ".omp/agent/models.yml");
-					if (!fs.existsSync(models)) throw new Error("No host models.yml found. Turn off Link host models.yml or configure custom providers first.");
-					fs.symlinkSync(models, path.join(adir, "models.yml"));
-				}
-				let settings = fs.readFileSync(path.join(app, "agents/general/config.yml"), "utf8");
-				const token = path.join(homeDir(), ".omp/auth-broker.token");
-				if (fs.existsSync(token)) {
-					fs.symlinkSync(token, path.join(profile, "auth-broker.token"));
-					settings += "\nauth:\n  broker:\n    url: http://127.0.0.1:18765\n";
-				}
-				fs.writeFileSync(path.join(adir, "config.yml"), settings, { mode: 0o600 });
 			} else fs.mkdirSync(path.dirname(soulFile), { recursive: true, mode: 0o700 });
 			replace(soulFile, bot.soul, bot.originalSoul, "SOUL.md");
 		}
@@ -125,7 +133,7 @@ function publish(s: Snapshot, id: string, bot?: { agent: AgentConfig; soul: stri
 	return { saved: id };
 }
 
-function persist(input: Extract<Request, { op: "save" | "archive" | "restore" }>): Result {
+async function persist(input: Extract<Request, { op: "save" | "archive" | "restore" }>): Promise<Result> {
 	const s = snapshot();
 	const stale = "Changed on the host. Reopen before saving; nothing was overwritten.";
 	if (input.op !== "save") {
@@ -146,8 +154,14 @@ function persist(input: Extract<Request, { op: "save" | "archive" | "restore" }>
 	if (mode !== "edit") {
 		if (Object.entries(s.config.agents).some(([key, a]) => key === id || a.profile === id || (a.folder ?? a.name) === id)
 			|| fs.existsSync(path.join(stateRoot(), id)) || fs.existsSync(path.join(s.root, ".omp-bots", `${id}.sqlite`))) throw new Error("Bot ID, profile or library already in use. Choose another ID.");
+		if (agent.model && !(await availableModels(undefined, linkModels)).models.includes(agent.model)) {
+			throw new Error("Model unavailable in the new profile. Browse models, link host models.yml for a trusted custom provider, or use Profile default and sign in after creation.");
+		}
 		agent.folder = id;
 		s.config.defaultAgent ??= id;
+	} else if (Object.keys(base.projects).some(key => !Object.hasOwn(agent.projects, key))) {
+		const used = sessions(id).find(chat => chat.project && Object.hasOwn(base.projects, chat.project) && !Object.hasOwn(agent.projects, chat.project));
+		if (used) throw new Error(`Cannot remove project "${used.project}": saved sessions still use it, including archived sessions. Keep the project ID and update its working folder instead.`);
 	}
 	s.config.agents[id] = agent;
 	return publish(s, id, { agent, soul, linkModels, originalSoul, create: mode !== "edit" });
@@ -161,15 +175,30 @@ function hostEnv() {
 	return env;
 }
 
-async function availableModels(source?: string) {
-	const { agents } = snapshot().config;
-	const profile = source && Object.hasOwn(agents, source) ? agents[source]!.profile ?? source : undefined;
-	const args = profile ? ["--profile", profile] : [];
-	const child = Bun.spawn([process.env.OMP_BOTS_OMP || "omp", ...args, "models", "--no-extensions", "--json"], {
+async function availableModels(source?: string, linkModels = false) {
+	if (source) {
+		const { agents } = snapshot().config;
+		if (!Object.hasOwn(agents, source)) throw new Error("Bot no longer available. Refresh the list.");
+		return listModels(agents[source]!.profile ?? source);
+	}
+	const profiles = path.join(homeDir(), ".omp/profiles");
+	fs.mkdirSync(profiles, { recursive: true, mode: 0o700 });
+	const preview = path.join(profiles, `bot-preview-${randomUUID()}`);
+	fs.mkdirSync(preview, { mode: 0o700 });
+	try {
+		configureProfile(preview, linkModels);
+		return await listModels(path.basename(preview));
+	} finally {
+		fs.rmSync(preview, { recursive: true, force: true });
+	}
+}
+
+async function listModels(profile: string) {
+	const child = Bun.spawn([process.env.OMP_BOTS_OMP || "omp", "--profile", profile, "models", "--no-extensions", "--json"], {
 		env: hostEnv(), cwd: homeDir(), stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 10000,
 	});
 	const text = await new Response(child.stdout).text();
-	if (await child.exited) throw new Error("Cannot list models on the host. Enter a provider/model ID instead.");
+	if (await child.exited) throw new Error("Cannot list models for this profile. Check OMP or use Profile default.");
 	const { models } = JSON.parse(text) as { models: { selector: string }[] };
 	return { models: models.map(m => m.selector).filter(Boolean).sort() };
 }
@@ -211,7 +240,7 @@ export async function request(input: Request): Promise<Result> {
 				templates: [{ id: pmTemplate.id, name: pmTemplate.name },
 					...Object.entries(config.templates ?? {}).map(([id, a]) => ({ id, name: a.name }))] };
 		}
-		case "models": return availableModels(input.source);
+		case "models": return availableModels(input.source, input.linkModels);
 		case "ai": return interview(input.messages);
 		case "draft": return { draft: prepare(snapshot(), input.mode, input.source).draft };
 		case "archive": case "restore": case "save": {
@@ -219,7 +248,7 @@ export async function request(input: Request): Promise<Result> {
 			fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
 			try { fs.mkdirSync(lock, { mode: 0o700 }); }
 			catch (e) { if ((e as NodeJS.ErrnoException).code === "EEXIST") throw new Error("Another save is in progress. Retry shortly."); throw e; }
-			try { return persist(input); } finally { fs.rmdirSync(lock); }
+			try { return await persist(input); } finally { fs.rmdirSync(lock); }
 		}
 		default: throw new Error("Unknown manager operation");
 	}

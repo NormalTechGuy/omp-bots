@@ -16,7 +16,7 @@ set -euo pipefail
 REPO=$(cd "$(dirname "$0")" && pwd)
 SHARE=${XDG_DATA_HOME:-$HOME/.local/share}/omp-bots
 CONF_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/omp-bots
-STATE=${XDG_STATE_HOME:-$HOME/.local/state}/omp-bots
+STATE=${OMP_BOTS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omp-bots}
 BIN_DIR=$HOME/.local/bin
 UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 CONFIG=${OMP_BOTS_CONFIG:-$CONF_DIR/config.json}
@@ -269,6 +269,14 @@ if [ $with_broker = 1 ]; then
 			for _ in $(seq 20); do curl -fsS -m 1 "http://$BROKER_ADDR/v1/healthz" >/dev/null 2>&1 && break; sleep 0.5; done
 		fi
 	fi
+fi
+
+# A token may outlive the broker. Remember the install choice for future profiles.
+if [ $dry = 0 ]; then
+	mkdir -p "$STATE"
+	pref=$(mktemp "$STATE/.broker.XXXXXX")
+	printf '%s\n' "$with_broker" > "$pref"
+	mv "$pref" "$STATE/.broker-enabled"
 fi
 
 if [ $with_tern = 1 ] && command -v tern >/dev/null 2>&1; then

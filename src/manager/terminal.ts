@@ -10,22 +10,25 @@ export interface Panel {
 	note(text: string): void;
 }
 
-async function change(ui: Panel, field: Field, profile?: string) {
+async function change(ui: Panel, field: Field, draft: Draft) {
 	const title = [field.label, field.hint].filter(Boolean).join("\n");
 	if (field.key === "model") {
-		const choice = await ui.pick(`Model · ${field.value || "Profile default"}`, ["Profile default", "Browse models", "Enter provider/model"]);
+		const source = draft.mode === "edit" ? draft.source : undefined;
+		const linkModels = draft.fields.some(f => f.key === "linkModels" && f.value === "on");
+		const hint = source ? "Bot profile" : linkModels ? "New profile with host models.yml" : "New profile without host models.yml. For custom providers, enable linking in Models before browsing.";
+		const choice = await ui.pick(`Model · ${field.value || "Profile default"}\n${hint}`, ["Profile default", "Browse models", "Enter provider/model"]);
 		if (!choice) return false;
 		if (choice === "Profile default") { field.value = ""; return true; }
 		if (choice === "Browse models") {
 			try {
-				const { models } = await request({ op: "models", source: profile });
+				const { models } = await request({ op: "models", source, linkModels });
 				if (models?.length) {
 					const selected = await ui.pick("Choose a model", models);
 					if (!selected) return false;
 					field.value = selected;
 					return true;
 				}
-				ui.note("No models found. Enter an ID or leave blank.");
+				ui.note("No models found. Leave the model blank to use Profile default and sign in after creation.");
 			} catch (e) { ui.note((e as Error).message); }
 		}
 	}
@@ -70,7 +73,7 @@ async function create(ui: Panel): Promise<Draft | undefined> {
 	for (const key of ["name", "id", "instructions", "model", "preset"]) {
 		const f = draft!.fields.find(x => x.key === key)!;
 		if (key === "id") f.value = draft!.fields[0]!.value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$|^\d+/g, "");
-		if (!await change(ui, f)) return;
+		if (!await change(ui, f, draft!)) return;
 	}
 	return draft;
 }
@@ -97,7 +100,7 @@ async function review(ui: Panel, draft: Draft) {
 			const choice = await ui.pick(group, [...labels, "Back to review"]);
 			if (!choice || choice === "Back to review") break;
 			const f = entries[labels.indexOf(choice)]!;
-			if (f.readonly) ui.note(f.hint ?? "Read-only"); else await change(ui, f, draft.mode === "edit" ? draft.source : undefined);
+			if (f.readonly) ui.note(f.hint ?? "Read-only"); else await change(ui, f, draft);
 		}
 	}
 }

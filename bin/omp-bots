@@ -43,9 +43,8 @@ need flock
 [ -f "$CONFIG" ] || die "no config at $CONFIG (run install.sh or use 'omp-bots bots' to create your first bot)"
 jq -e '.agents | type == "object"' "$CONFIG" >/dev/null 2>&1 || die "$CONFIG is not valid JSON with an \"agents\" object"
 
-if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ] && jq -e '.agents == {}' "$CONFIG" >/dev/null; then
-	exec "$0" bots
-fi
+bare=0
+if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then bare=1; fi
 cmd=run
 case "${1:-}" in run|status|sessions|projects|use|render|doctor|tern-plugin) cmd=$1; shift ;; esac
 
@@ -101,7 +100,10 @@ fi
 
 cfg() { jq -r --arg a "$agent" "$1" "$CONFIG"; }
 agent=${agent:-$(jq -r '.defaultAgent as $d | .agents | with_entries(select(.value.archived != true)) | if .[$d // ""] then $d else keys[0] // empty end' "$CONFIG")}
-[ -n "$agent" ] || die "no active bots in $CONFIG; run 'omp-bots bots' to create or restore one"
+if [ -z "$agent" ]; then
+	if [ "$bare" = 1 ]; then exec "$0" bots; fi
+	die "no active bots in $CONFIG; run 'omp-bots bots' to create or restore one"
+fi
 [ "$(cfg '.agents[$a] != null')" = true ] || die "agent '$agent' is not in $CONFIG"
 [[ $agent =~ ^[a-z][a-z0-9-]*$ ]] || die "agent id '$agent' must match ^[a-z][a-z0-9-]*$"
 if [ "$cmd" = run ] && [ "$(cfg '.agents[$a].archived')" = true ]; then die "agent '$agent' is archived; restore it in omp-bots bots"; fi
@@ -199,7 +201,7 @@ render_identity() {
 
 status_json() {
 	local state held=false
-	state=$(registry status)
+	state=$(registry status) || return 1
 	if lease_held "$(jq -r '.sessionId // empty' <<<"$state")"; then held=true; fi
 	jq --arg agent "$agent" --arg name "$name" --arg project "$project" --arg path "$pdir" --argjson leased "$held" \
 		'. + {agent:$agent, name:$name, project:$project, path:$path, sessionLeased:$leased}' <<<"$state"
@@ -224,11 +226,14 @@ render)
 	[ -f "$SHARE/agents/$template/APPEND_SYSTEM.md.tpl" ] || die "no identity template at $SHARE/agents/$template/APPEND_SYSTEM.md.tpl"
 	render_identity; echo "rendered $agent_dir/APPEND_SYSTEM.md"; exit 0 ;;
 doctor)
-	ok() { printf '  ok    %s\n' "$*"; }
-	bad() { printf '  FAIL  %s\n' "$*"; }
+	passed=0 failed=0
+	ok() { ((++passed)); printf '  ok    %s\n' "$*"; }
+	bad() { ((++failed)); printf '  FAIL  %s\n' "$*"; }
 	info() { printf '  info  %s\n' "$*"; }
 	echo "omp-bots doctor: agent $agent, project $project"
-	if command -v "$OMP_BIN" >/dev/null; then ok "omp: $("$OMP_BIN" --version 2>/dev/null)"; else bad "omp not found"; fi
+	if ! command -v "$OMP_BIN" >/dev/null; then bad "omp not found: $OMP_BIN"
+	elif version=$("$OMP_BIN" --version); then ok "omp: $version"
+	else bad "$OMP_BIN --version failed"; fi
 	if [ -d "$agent_dir" ]; then ok "profile $profile at $agent_dir"; else bad "profile dir missing: $agent_dir"; fi
 	if grep -qs "${BROKER_URL#http://}" "$agent_dir/config.yml"; then
 		if [ -L "$HOME/.omp/profiles/$profile/auth-broker.token" ]; then ok "broker token linked (not copied)"; else bad "broker token link missing: $HOME/.omp/profiles/$profile/auth-broker.token"; fi
@@ -250,8 +255,7 @@ doctor)
 	if [ -f "$index" ]; then info "brain index $index"; else info "brain index not built yet ($index; the agent builds it on start)"; fi
 	# Search options, checked with the extension's own rules (scripts/check-config.ts): an agent with an
 	# invalid value has omp-bots off, so none of its options is reported usable.
-	if command -v bun >/dev/null 2>&1; then bun_run=(bun); else bun_run=(env BUN_BE_BUN=1 "$OMP_BIN"); fi
-	optprob=$(BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 "${bun_run[@]}" "$SHARE/scripts/check-config.ts" "$CONFIG" --agent "$agent" 2>&1) || optprob=$(printf '%s\tconfig: %s' "$agent" "$optprob")
+	optprob=$(BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 "${runtime[@]}" "$SHARE/scripts/check-config.ts" "$CONFIG" --agent "$agent" 2>&1) || optprob=$(printf '%s\tconfig: %s' "$agent" "$optprob")
 	if [ -n "$optprob" ]; then
 		while IFS=$'\t' read -r _ msg; do bad "$msg; omp-bots is off for agent $agent until it is fixed"; done <<<"$optprob"
 	else
@@ -279,7 +283,11 @@ doctor)
 	if [ -n "$gl" ]; then
 		if (cd "$pdir" 2>/dev/null && GLAB_CONFIG_DIR="$gl" glab auth status >/dev/null 2>&1); then ok "glab authenticated with $gl"; else bad "glab not authenticated with $gl"; fi
 	fi
-	status_json | jq -r '"  info  running=\(.running) session=\(.sessionId // "none")"'
+	if ! status_json | jq -er '"  info  running=\(.running) session=\(.sessionId // "none")"'; then
+		bad "could not read session status"
+	fi
+	printf 'omp-bots doctor: %d passed, %d failed\n' "$passed" "$failed"
+	if [ "$failed" -gt 0 ]; then exit 1; fi
 	exit 0 ;;
 esac
 

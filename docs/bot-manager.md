@@ -28,7 +28,7 @@ To see **Bot Manager** in the New Block chooser, select **Settings → General �
 
 Choose **New bot** to start a draft or the gear beside a bot to edit it. Pick a section in the sidebar, or use the section picker in a narrow pane. Tab and Shift+Tab move between sections. Escape goes back. **More** on an existing bot offers Duplicate, Save as template and Archive.
 
-In **Memory and context**, open **Search and recall**, **Note-taker** or **Context engine** to see each setting and its default. Use the reset arrow to remove an override. **Profile default** means OMP chooses the value from the bot’s profile. Use **Review save** to check the changes before confirming.
+In **Memory and context**, open **Search and recall**, **Note-taker** or **Context engine** to see each setting and its default. Use the reset arrow to remove an override. **Profile default** means OMP chooses the value from the bot’s profile. **Review save** shows individual changes before you confirm. Private SOUL text and environment values stay hidden in the review.
 
 ![Tern settings with the section sidebar and individual search and recall controls](images/tern-draft.png)
 
@@ -37,8 +37,10 @@ In **Memory and context**, open **Search and recall**, **Note-taker** or **Conte
 - Open a bot's settings (`/bots edit aster` or `omp-bots edit aster`) to change its
   personality, model, tools, worker models, integrations, memory and workspace. The shell
   and OMP accept JSON for advanced settings. In Tern, add projects, worker roles and
-  environment variables individually. Browse models from the host (the bot's profile when editing)
-  or enter a provider/model ID. For a trusted new bot that needs custom providers, turn on
+  environment variables individually. **Browse models** uses the bot's profile when editing
+  and previews the proposed profile when creating a bot. New bots check an explicit
+  `provider/model` ID again on save. If you need to sign in first, save with **Profile default**,
+  sign in under the bot's profile, then edit the model. For a trusted new bot that needs custom providers, turn on
   **Models → Link host models.yml** before saving. This shares the default profile's live
   provider file, including any credentials in it. Copies and templates never inherit this link.
   Empty overrides inherit the profile. Environment changes are

@@ -8,6 +8,8 @@ omp-bots status --agent aster --json
 omp-bots sessions --agent aster --json
 ```
 
+`doctor` reports all checks and exits with status 1 if any fail. Read the `FAIL` lines before retrying. If all bots are archived, run `omp-bots` in a terminal and choose **Archived bots** to restore one.
+
 ## Installation and sign-in
 
 | Symptom | What to check |
@@ -22,6 +24,8 @@ omp-bots sessions --agent aster --json
 ## Saving and launching
 
 - **Changed on the host:** another save changed the catalog or SOUL. Reopen the bot, compare the current values and reapply your changes. Don't overwrite the file with the old draft.
+- **Cannot remove project:** active or archived sessions still refer to that ID. Keep the project and change its working folder if you moved it. If you removed it by hand, add the original ID back with the correct path.
+- **Model unavailable in the new profile:** choose **Profile default** to sign in later, or enable **Link host models.yml** for a trusted bot and browse again. Listing a model checks the profile's catalog, not whether a provider will accept a request.
 - **ID already in use:** archived bots, existing profile folders and prior state can reserve an ID. Restore from **Archived bots** or choose a different ID. Don't delete a profile to free a name.
 - **Invalid JSON:** give each advanced field just its own object. Check the full catalog with `jq empty ~/.config/omp-bots/config.json`. This checks syntax, not paths or model availability.
 - **Already open or exit status 3:** find the running session in **Sessions**. Return to its pane or use **New session**. Never delete a live session's lock.

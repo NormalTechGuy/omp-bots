@@ -29,7 +29,9 @@ bot once you have one.
 
 Use `./install.sh --no-setup` to skip the menu. Updates, dry runs and non-interactive
 installs never prompt. Without systemd user services, use `--no-broker` and sign in
-with `omp --profile ID` after saving your bot. Tern is optional (`--no-tern`).
+with `omp --profile ID` after saving your bot with **Profile default**. Bot Manager remembers
+the last install's broker choice for new profiles, even if an old broker token remains.
+Existing profiles keep their settings. Tern is optional (`--no-tern`).
 
 Add `export PATH="$HOME/.local/bin:$PATH"` to your shell startup file if needed. [Create Aster](getting-started.md) to check your first conversation.
 

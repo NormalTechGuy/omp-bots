@@ -26,10 +26,27 @@ local function destination(label, hint, command, extra)
 	node.p.actions, node.p.grow, node.p.basis = { click = command }, 1, 0
 	return ui.row({ node })
 end
-local function shorten(text, limit)
-	local clean = text:gsub("%s+", " ")
-	local pos = utf8.offset(clean, limit + 1)
-	return if pos and pos <= #clean then clean:sub(1, pos - 1) .. "…" else clean
+local function clip(text, limit)
+	local pos = utf8.offset(text, limit + 1)
+	return if pos and pos <= #text then text:sub(1, pos - 1) .. "…" else text
+end
+local function shorten(text, limit) return clip(text:gsub("%s+", " "), limit) end
+local function changeLine(change, limit)
+	local before, after = change.before:gsub("%s+", " "), change.after:gsub("%s+", " ")
+	if before == after then return ui.text({ ui.span(change.label .. ": ", "strong"), ui.span("Edited", "muted") }) end
+	local old, new = clip(before, limit), clip(after, limit)
+	-- Long paths and instructions can differ only beyond the initial preview.
+	if old == new then
+		local start = 1
+		for i, point in utf8.codes(before) do
+			if after:byte(i) == nil or utf8.codepoint(after, i) ~= point then break end
+			start = i
+		end
+		local pos = utf8.offset(before, -12, start) or 1
+		local prefix = if pos > 1 then "…" else ""
+		old, new = prefix .. clip(before:sub(pos), limit), prefix .. clip(after:sub(pos), limit)
+	end
+	return ui.text({ ui.span(change.label .. ": ", "strong"), ui.span(old .. " → ", "muted"), ui.span(new) })
 end
 local function entry(s, multi, placeholder, secret)
 	return ui.node(if multi then "editor" else "input", { key = "entry", text = s.text, cursor = s.cursor,
@@ -120,8 +137,10 @@ local function review(s, cx, add)
 	local dock = { quiet("Cancel", "leave") }
 	if mode == "edit" then table.insert(dock, quiet("More", "botMenu", "more")) end
 	table.insert(dock, spacer())
-	local n = #settings.changes(form)
-	if not narrow and n > 0 then table.insert(dock, muted(if n == 1 then "1 change" else n .. " changes")) end
+	if not narrow then
+		local n = #settings.changes(form)
+		if n > 0 then table.insert(dock, muted(if n == 1 then "1 change" else n .. " changes")) end
+	end
 	table.insert(dock, main("Review save", "check", "check"))
 	return dock
 end
@@ -232,12 +251,17 @@ local function view(s, cx)
 		dock = { quiet("Cancel", if s.page == "archive" then "botMenu" else "archived"), spacer(), button(label, "confirm", nil, if s.page == "archive" then "danger" else "primary") }
 	elseif s.page == "review" then dock = review(s, cx, add)
 	elseif s.page == "models" then
-		add(title("Choose a model")); add(ui.node("input", { key = "entry", icon = "search", text = s.text, cursor = s.cursor, placeholder = "Filter models" }))
+		add(title("Choose a model"))
+		local link = s.form.fields.linkModels
+		if link then
+			add(muted(if link.value == "on" then "New profile with the host’s models.yml." else "New profile without host models.yml. For custom providers, enable linking in Models first."))
+		end
+		add(ui.node("input", { key = "entry", icon = "search", text = s.text, cursor = s.cursor, placeholder = "Filter models" }))
 		local matches = {}
 		for i, model in s.models do
 			if model:lower():find(s.text:lower(), 1, true) then table.insert(matches, ui.node("item", { key = "model" .. i, label = model, icon = "sparkle" })) end
 		end
-		add(ui.node("list", { key = "models", filter = s.text, empty = if #s.models == 0 then "No models available. Go back to enter a model ID or use the profile default." else "No matches. Try another name.", virtual = true }, matches))
+		add(ui.node("list", { key = "models", filter = s.text, empty = if #s.models == 0 then "No models available. Use Profile default and sign in under the bot’s profile." else "No matches. Try another name.", virtual = true }, matches))
 		dock = { back("modelBack") }
 	elseif s.page == "field" or s.page == "interview" then
 		local r = s.editor
@@ -254,7 +278,11 @@ local function view(s, cx)
 			add(ui.kv({ { "ID", f.id.value }, { "Model", if f.model.value ~= "" then f.model.value else "Profile default" }, { "Tool access", f.preset.value } }))
 		end
 		local changed = settings.changes(s.form)
-		if #changed > 0 then add(ui.text("Changed: " .. table.concat(changed, ", "))) end
+		if #changed > 0 then
+			local lines = {}
+			for _, change in changed do table.insert(lines, changeLine(change, if cx.cols < 85 then 36 else 64)) end
+			add(ui.lines(lines))
+		elseif save and s.form.draft.mode == "edit" then add(muted("No changes.")) end
 		add(muted(if save then "Save on the connected host. Changes apply on the next launch." else "Unsaved edits will be lost."))
 		dock = { back("review"), spacer(), button(if save then "Save" else "Discard", if save then "save" else "home", nil, if save then "primary" else "danger") }
 	end

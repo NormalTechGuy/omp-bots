@@ -105,7 +105,7 @@ Tern shows individual controls with defaults. In OMP and the shell each field be
 
 ## Shell commands
 
-Replace `A`, `P` and `ID` with bot, project and session IDs as applicable. Without a bot, bare `omp-bots` opens the manager. `--agent A` selects a specific bot for status, sessions, projects, use, render and doctor.
+Replace `A`, `P` and `ID` with bot, project and session IDs as applicable. With no active bots (including when all are archived), bare `omp-bots` opens the manager in an interactive terminal. Non-interactive commands fail instead of prompting. `--agent A` selects a specific bot for status, sessions, projects, use, render and doctor.
 
 | Command | What it does |
 | --- | --- |
@@ -119,7 +119,7 @@ Replace `A`, `P` and `ID` with bot, project and session IDs as applicable. Witho
 | `omp-bots projects [--json]` | Configured projects, current one marked |
 | `omp-bots use PROJECT` | Make PROJECT the one that opens by default |
 | `omp-bots render` | Rewrite the identity from the template now |
-| `omp-bots doctor` | Check the installation |
+| `omp-bots doctor` | Summarize installation checks. Exit 0 if healthy, 1 if any check fails. |
 | `omp-bots tern-plugin DIR` | Write a copy of the Tern plugin for the phone or another machine to `DIR/omp-bots` |
 | `omp-bots bots` | Open Bot Manager |
 | `omp-bots new` / `omp-bots edit A` | Create or edit a bot |

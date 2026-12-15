@@ -24,7 +24,7 @@ export interface Message { role: "user" | "assistant"; text: string }
 export type Request =
 	| { op: "menu"; action: MenuAction }
 	| { op: "list" }
-	| { op: "models"; source?: string }
+	| { op: "models"; source?: string; linkModels?: boolean }
 	| { op: "draft"; mode: Mode; source?: string }
 	| { op: "save"; draft: Draft }
 	| { op: "archive" | "restore"; id: string; revision: string }

@@ -134,7 +134,8 @@ local function action(s, act, value, cx)
 		edit(s, cx, "")
 	elseif act == "browse" then
 		local draft = s.form.draft
-		call(s, cx, { op = "models", source = if draft.mode == "edit" then draft.source else nil })
+		local link = s.form.fields.linkModels
+		call(s, cx, { op = "models", source = if draft.mode == "edit" then draft.source else nil, linkModels = link and link.value == "on" })
 	elseif act == "modelBack" then
 		s.page, s.models = "field", nil
 		edit(s, cx, s.manual)

@@ -17,9 +17,13 @@ local function effective(t, k, fallback)
 	return t[k]
 end
 local function status(b) return if b then "On" else "Off" end
-local function display(value)
+local function display(value, unit)
 	if type(value) == "boolean" then return status(value) end
-	return tostring(value)
+	if type(value) == "number" then
+		if value == 1 and unit ~= "ms" then unit = unit:gsub("s$", "") end
+		return value .. " " .. unit
+	end
+	return value or "Installed model"
 end
 local function lines(text)
 	local values = {}
@@ -72,12 +76,11 @@ local function preferences(form, page, values, defaults, commit)
 		local key, label, hint, min, max = unpack(spec)
 		local default = defaults[key]
 		local value = effective(values, key, default)
-		local row = { label = label, hint = hint, reset = values[key] ~= nil, default = display(default or "Installed model") }
+		local row = { label = label, hint = hint, reset = values[key] ~= nil, default = display(default, hint) }
 		if type(default) == "boolean" then
-			row.on, row.default = not not value, status(default)
+			row.on = not not value
 		elseif type(default) == "number" then
 			row.value, row.unit = tostring(value), hint
-			row.default ..= " " .. hint
 			row.hint = if max then "Range: " .. min .. " to " .. max .. " " .. hint else "Enter a value in " .. hint .. "."
 		else
 			row.value = value or ""
@@ -131,7 +134,7 @@ local function store(f, data)
 end
 
 function settings.new(draft)
-	local form = { draft = draft, groups = {}, fields = {}, data = {}, initial = {}, existing = {} }
+	local form = { draft = draft, groups = {}, fields = {}, data = {}, initial = {}, originals = {}, existing = {} }
 	local last
 	for _, f in draft.fields do
 		if last ~= f.group then
@@ -148,24 +151,124 @@ function settings.new(draft)
 	return form
 end
 
-function settings.changes(form)
-	local names = {}
-	for _, f in form.draft.fields do
-		if form.initial[f.key] ~= f.value then table.insert(names, f.label) end
+local projectFields = {
+	{ "path", "Working folder", "Absolute host path or ~/Projects/book" },
+	{ "gitlab", "GitLab project", "Optional namespace/project" },
+	{ "rules", "Rule files", "One relative path per line. Loaded at the start of a session.", true },
+	{ "docs", "Searchable documents", "One glob per line, such as docs/**/*.md", true },
+}
+
+local function preferenceChanges(add, section, before, after, defaults, label)
+	for _, spec in info[section] do
+		local key, field, unit = unpack(spec)
+		local old, new = before[key], after[key]
+		if key == "rerank" then
+			if type(old) == "table" then old = true end
+			if type(new) == "table" then new = true end
+		end
+		if old == new then continue end
+		local function describe(value)
+			if value == nil then return "Default: " .. display(defaults[key], unit) end
+			if key == "embedModel" and value == false then return "Keyword and link search only" end
+			return display(value, unit)
+		end
+		add(label .. " · " .. field, describe(old), describe(new))
 	end
-	return names
+end
+
+local function collectionChanges(add, section, before, after)
+	local names = table.clone(before)
+	for name in after do names[name] = true end
+	for _, name in keys(names) do
+		local old, new = before[name], after[name]
+		if section == "roles" then
+			if old ~= new then add("Worker model · " .. name, old or "Profile default", new or "Profile default") end
+			continue
+		end
+		for _, spec in projectFields do
+			local key, label, _, list = unpack(spec)
+			local a, b = old and old[key], new and new[key]
+			if list then
+				if a then a = table.concat(a, "\n") end
+				if b then b = table.concat(b, "\n") end
+			end
+			if a ~= b then
+				local function describe(value)
+					if not value or value == "" then return "None" end
+					return if list then value:gsub("\n", ", ") else value
+				end
+				add("Project " .. name .. " · " .. label, if old then describe(a) else "Not set",
+					if new then describe(b) else "Project removed")
+			end
+		end
+	end
+end
+
+local function plainValue(f, value)
+	if value == "" then
+		if f.key == "name" or f.key == "id" then return "Not set" end
+		if f.key == "label" then return "Bot name" end
+		if f.key == "defaultProject" then return "Automatic" end
+		if f.key == "tools" then return "None" end
+		return empty[f.key] or "Not set"
+	end
+	if f.kind == "choice" then
+		if value == "inherit" then return "Profile default" end
+		return value:sub(1, 1):upper() .. value:sub(2)
+	end
+	return value
+end
+
+function settings.changes(form)
+	local changes = {}
+	local function add(label, before, after)
+		table.insert(changes, { label = label, before = before, after = after })
+	end
+	for _, f in form.draft.fields do
+		local key = f.key
+		local initial = form.initial[key]
+		if initial == f.value then continue end
+		if key == "soul" then
+			add(f.label, if initial == "" then "Not set" else "Set (hidden)",
+				if f.value == "" then "Removed" elseif initial == "" then "Set (hidden)" else "Replaced (hidden)")
+		elseif key == "env" then
+			-- The draft only carries pending operations. Keep both names and values out of the review.
+			local added, replaced, removed = 0, 0, 0
+			for name, value in form.data.env do
+				if value == tern.json.null then removed += 1
+				elseif form.existing[name] then replaced += 1
+				else added += 1 end
+			end
+			local actions = {}
+			if added > 0 then table.insert(actions, added .. " added") end
+			if replaced > 0 then table.insert(actions, replaced .. " replaced") end
+			if removed > 0 then table.insert(actions, removed .. " removed") end
+			add(f.label, count(form.existing, "variable"), table.concat(actions, ", "))
+		elseif f.kind ~= "json" then
+			add(f.label, plainValue(f, initial), plainValue(f, f.value))
+		else
+			-- Decode the untouched snapshot only when this section first changes.
+			if not form.originals[key] then form.originals[key] = if initial == "" then {} else tern.json.decode(initial) end
+			local before, after = form.originals[key], form.data[key]
+			if info[key] then
+				preferenceChanges(add, key, before, after, f.defaults, f.label)
+				if key == "brain" and (type(before.rerank) == "table" or type(after.rerank) == "table") then
+					preferenceChanges(add, "rerank", if type(before.rerank) == "table" then before.rerank else {},
+						if type(after.rerank) == "table" then after.rerank else {}, f.rerankDefaults, "Reranker")
+				end
+			elseif key == "roles" or key == "projects" then
+				collectionChanges(add, key, before, after)
+			end
+		end
+	end
+	return changes
 end
 
 local function projectRows(form, name)
 	local projects = form.data.projects
 	local p = projects[name] or {}
 	local rows = {}
-	for _, spec in {
-		{ "path", "Working folder", "Absolute host path or ~/Projects/book" },
-		{ "gitlab", "GitLab project", "Optional namespace/project" },
-		{ "rules", "Rule files", "One relative path per line. Loaded at the start of a session.", true },
-		{ "docs", "Searchable documents", "One glob per line, such as docs/**/*.md", true },
-	} do
+	for _, spec in projectFields do
 		local key, label, hint, list = unpack(spec)
 		local value = if list then table.concat(p[key] or {}, "\n") else p[key] or ""
 		table.insert(rows, { label = label, value = value, multiline = list, hint = hint,
@@ -260,7 +363,7 @@ function settings.rows(form)
 		else
 			row.summary = if value ~= "" then value else empty[key] or "Optional"
 			if key == "preset" then row.summary = descriptions[value] end
-			if key == "soul" and value ~= "" then row.summary = trim((value:gsub("<!%-%-.-%-%->", ""))) end
+			if key == "soul" and value ~= "" then row.summary = "Private instructions set" end
 			if key == "label" and value == "" then row.summary = if fields.name.value == "" then "Bot name" else fields.name.value .. " · Default" end
 			if key == "cwd" and next(data.projects) then row.summary = "Uses the selected project folder" end
 			if key == "defaultProject" then
