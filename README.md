@@ -2,9 +2,9 @@
 
 Give [oh-my-pi](https://github.com/can1357/oh-my-pi) (OMP) a set of named bots you can come back to. Each has its own profile, instructions, saved conversations and searchable Markdown notes. Use a shell, open `/bots` in OMP, or add the optional [Tern](https://tern.so) Bot Manager.
 
-You might keep a planning assistant for weekly notes and a researcher for a book. Run separate conversations in parallel. When they need to compare work, share a finding instead of an entire transcript.
+![Tern Bot Manager listing a weekly planner, research assistant and code reviewer, each with its own sessions and settings](docs/images/tern-catalog.png)
 
-![Reviewing Aster, a planning assistant, in the OMP Bot Manager](docs/images/omp-review.png)
+*An example setup in Tern. A fresh install starts empty. Create the bots you need, run their chats in parallel and use Shared spaces to share selected findings instead of entire transcripts.*
 
 ## Quick start
 

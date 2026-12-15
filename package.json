@@ -1,7 +1,7 @@
 {
   "name": "omp-bots",
   "version": "0.1.0",
-  "description": "Persistent named agents for oh-my-pi (omp): a project manager with a Markdown second brain, a cache-aware context engine and a Tern button.",
+  "description": "Create and manage persistent bots for oh-my-pi (OMP). Each bot has its own instructions, searchable Markdown memory and parallel chats. Share selected findings across bots from the terminal or Tern.",
   "license": "MIT",
   "repository": "github:NormalTechGuy/omp-bots",
   "private": true,
