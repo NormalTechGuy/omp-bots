@@ -26,6 +26,6 @@ For a manager-created Aster, that's normally `~/Agents/aster/SOUL.md`. You can e
 
 For a second planner, select **Aster → Save as template**, name the template **Planner** (ID `planner`) and save. Choose **New bot → From template → Planner**, set a new name and ID, and review tools and model before saving. A template is a starting point, not a live link. **Duplicate** is quicker for a one-off copy. These creation options appear only when a template or an active bot exists.
 
-A saved manager template is distinct from the installed `general` and `pm` identity files used by [hand-written configurations](configuration.md).
+**Project Manager** (`builtin:pm`) is always available, including before you create your first bot. It starts with editable PM instructions and a fresh copy of the bundled [PM SOUL](../agents/pm/SOUL.md), not another bot's private notes. It uses the general profile so it doesn't assume a GitLab project or impose worker models. A template you save as `pm` remains separate. [Try a project planning example](examples.md#project-manager-plan-a-print-release).
 
 [All guides](../README.md#guides)

@@ -1,5 +1,5 @@
 import { brainProblems, expandHome } from "../core/config";
-import { type AgentConfig, DEFAULT_BRAIN, DEFAULT_CONTEXT, DEFAULT_OBSERVER } from "../core/types";
+import { type AgentConfig, DEFAULT_BRAIN, DEFAULT_CONTEXT, DEFAULT_OBSERVER, DEFAULT_RERANK } from "../core/types";
 import type { Field, Mode } from "./protocol";
 import { isAbsolute } from "node:path";
 
@@ -52,7 +52,9 @@ export function fields(mode: Mode, id: string, a: AgentConfig, soul: string): Fi
 	toggle("projectMcp", "Discover project MCP config", s?.mcp?.enableProjectConfig);
 	add("servers", "Allowed MCP servers", csv(s?.mcp?.allowedServers), "Comma-separated server names. Blank inherits discovery, not deny-all.");
 	if (!template) {
-		add("env", "Environment changes", "", `Existing values hidden. Set strings or null to remove a key. Current keys: ${Object.keys(a.env ?? {}).join(", ") || "none"}.`, "json");
+		const keys = Object.keys(a.env ?? {});
+		add("env", "Environment changes", "", `Existing values hidden. Set strings or null to remove a key. Current keys: ${keys.join(", ") || "none"}.`, "json");
+		out.at(-1)!.existingKeys = keys;
 		add("label", "Tern widget label", a.tern?.label);
 		add("keys", "Tern shortcuts", csv(a.tern?.keys), "Comma-separated, e.g. ctrl+alt+w.");
 		group = "Workspace";
@@ -63,6 +65,9 @@ export function fields(mode: Mode, id: string, a: AgentConfig, soul: string): Fi
 	group = "Memory and context";
 	for (const [key, label, defaults] of [["brain", "Search and recall", DEFAULT_BRAIN], ["observer", "Note-taker", DEFAULT_OBSERVER], ["context", "Context engine", DEFAULT_CONTEXT]] as const) {
 		add(key, label, pretty(a[key]), `Overrides only. Defaults: ${JSON.stringify(defaults)}`, "json");
+		const field = out.at(-1)!;
+		field.defaults = { ...defaults };
+		if (key === "brain") field.rerankDefaults = DEFAULT_RERANK;
 	}
 	return out;
 }

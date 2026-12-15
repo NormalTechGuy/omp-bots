@@ -10,6 +10,9 @@ export interface Field {
 	options?: string[];
 	hint?: string;
 	readonly?: boolean;
+	defaults?: Record<string, unknown>;
+	rerankDefaults?: Record<string, string | number>;
+	existingKeys?: string[];
 }
 export interface Draft {
 	mode: Mode;
@@ -29,7 +32,8 @@ export type Request =
 export interface Result {
 	menu?: Menu;
 	models?: string[];
-	bots?: { id: string; name: string; archived: boolean }[];
+	bots?: { id: string; name: string; archived: boolean; preset: string }[];
+	defaultAgent?: string;
 	templates?: { id: string; name: string }[];
 	revision?: string;
 	draft?: Draft;

@@ -6,7 +6,7 @@ After [installation](installation.md), make **Aster**, a planning assistant that
 
 Open `omp-bots bots` in a shell or type `/bots` in a new OMP session. Choose **New bot → Manual setup**. Manual setup doesn't call a model. If you prefer an interview, describe the same job and check the suggested settings before saving.
 
-![New bot options in OMP: AI interview or Manual setup](images/omp-create.png)
+![New bot options in OMP: AI interview, Manual setup or From template](images/omp-create.png)
 
 ## 2. Give Aster a job
 

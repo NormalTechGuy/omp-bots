@@ -40,7 +40,10 @@ export type MenuAction = Record<string, string>;
 export interface Menu {
 	title: string;
 	detail?: string;
-	items: { label: string; detail?: string; action: MenuAction }[];
+	items: {
+		label: string; detail?: string; action: MenuAction;
+		choice?: { label: string; hint: string; selected: number; options: { label: string; action: MenuAction }[] };
+	}[];
 	back?: MenuAction;
 	launch?: { agent: string; id: string; pane?: string; running?: boolean; ownerPid?: number };
 	input?: { label: string; value: string; action: MenuAction; multiline?: boolean };

@@ -17,8 +17,9 @@ git clone https://github.com/NormalTechGuy/omp-bots ~/Projects/omp-bots && cd ~/
 ```
 
 A fresh install starts with **zero bots**. In a terminal, Bot Manager opens automatically.
-Choose **New bot → AI interview** to describe what you want, or **Manual setup** to fill
-in the details yourself. No project is required. Review the draft and choose **Save bot**
+Choose **New bot → AI interview** to describe what you want, **Manual setup** to enter
+the details yourself, or **From template → [Project Manager](examples.md#project-manager-plan-a-print-release)**.
+No project is required. Review the draft and choose **Save bot**
 to create the profile. The first bot you save becomes the default.
 
 You can also close the manager without creating anything. Run `~/.local/bin/omp-bots bots`

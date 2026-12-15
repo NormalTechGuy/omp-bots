@@ -1,6 +1,37 @@
-# Three bots you can try
+# Four bot workflows to try
 
-Use **New bot → Manual setup**. The instructions below are inputs, and the checks describe what to look for, not recorded model answers. Choose a model available in your profile. Use fictional data while trying the workflows.
+Use the built-in template for the project manager and **New bot → Manual setup** for the other bots. Choose a model available in your profile. The checks below describe what to look for, not recorded model answers.
+
+## Project Manager: plan a print release
+
+Choose **New bot → From template → Project Manager** in Bot Manager, or open the draft directly:
+
+```sh
+omp-bots bots fromTemplate builtin:pm
+```
+
+![The Project Manager draft in OMP, with Identity selected for editing](images/omp-pm.png)
+
+Under **Identity**, change the display name to **Studio lead** and the ID to `studio-pm`. Review the role and SOUL. Leave **Permissions** on **Assisted** so you can review tool calls. Save and confirm. No repository, GitLab account or specific model provider is required.
+
+```sh
+omp-bots doctor --agent studio-pm
+omp-bots run --agent studio-pm
+```
+
+Give the PM a brief with a missing dependency:
+
+> We need 200 posters by Monday. The printer needs final PDFs by Friday at noon. Jo owns design. We don't have a proof approver or a confirmed turnaround time. Plan only. Don't contact anyone, change files or delegate.
+
+Look for a sequence from design through approval, submission and delivery. The PM should flag the missing approver and ask whether the printer can deliver by Monday. It shouldn't report the deadline as guaranteed.
+
+Now give it a status update:
+
+> Lee agreed to approve proofs by Thursday at 4 pm. Jo sent a draft, not the final PDF. What's done, what's blocked and what should I check next?
+
+Check that the approver is assigned but approval is still pending. The printer's turnaround is still unknown. Exit and reopen `omp-bots run --agent studio-pm` to continue the same plan.
+
+For software teams, the separate [GitLab PM configuration](../config.example.json) uses the [repository-specific PM profile](../agents/pm/APPEND_SYSTEM.md.tpl) with worker roles and GitLab playbooks. Adapt the example project paths and models before [installing a hand-written configuration](configuration.md).
 
 ## Aster: a personal planner
 
@@ -24,7 +55,9 @@ Create **Fern** (`fern`), choose **Read-only**, and use this role:
 
 > Answer from the supplied documents. For every claim, cite a filename and quote the supporting line. Say when the sources disagree or are silent.
 
-Under **Workspace → Optional projects**, enter this object and set **Default project ID** to `studio`:
+In Tern, choose **Workspace → Optional projects → Add project**. Enter `studio`, then `~/Projects/studio-notes`. Edit **Searchable documents** and add `docs/**/*.md`. The first project is the default.
+
+In OMP or the shell, enter the equivalent object under **Workspace → Optional projects** and set **Default project ID** to `studio`:
 
 ```json
 {"studio":{"path":"~/Projects/studio-notes","docs":["docs/**/*.md"]}}

@@ -1,0 +1,263 @@
+local ui = tern.ui
+local settings = require("./settings")
+local modes = { new = "New bot", edit = "Settings", duplicate = "Duplicate bot", template = "Save as template", fromTemplate = "New bot" }
+local function button(label, command, icon, variant, title)
+	return ui.button(label, { icon = icon, variant = variant, title = title, aria = title, actions = { click = command } })
+end
+local function quiet(label, command, icon, title) return button(label, command, icon, "quiet", title) end
+local function main(label, command, icon) return button(label, command, icon, "primary") end
+local function spacer() return ui.node("row", { grow = 1 }) end
+local function bar(children) return ui.node("row", { gap = "sm", wrap = true }, children) end
+local function title(text) return ui.text({ ui.span(text, "title") }) end
+local function muted(text) return ui.text({ ui.span(text, "muted") }) end
+local function back(cmd, label) return quiet(label or "Back", cmd, "arrow-left") end
+local function avatar(name, id)
+	local first, second = name:match("^(%S+)%s+(%S+)")
+	local initials = if second then first:sub(1, utf8.offset(first, 2) - 1) .. second:sub(1, utf8.offset(second, 2) - 1) else name
+	return ui.node("avatar", { variant = "square", text = initials:upper(), seed = id, title = name })
+end
+local function row(label, hint, controls)
+	return ui.node("field", { variant = "row", label = label, hint = hint }, controls)
+end
+local function destination(label, hint, command, extra)
+	local controls = { quiet("", command, "chev-r", "Open " .. label) }
+	if extra then table.insert(controls, extra) end
+	local node = row(label, hint, controls)
+	node.p.actions, node.p.grow, node.p.basis = { click = command }, 1, 0
+	return ui.row({ node })
+end
+local function shorten(text, limit)
+	local clean = text:gsub("%s+", " ")
+	local pos = utf8.offset(clean, limit + 1)
+	return if pos and pos <= #clean then clean:sub(1, pos - 1) .. "…" else clean
+end
+local function entry(s, multi, placeholder, secret)
+	return ui.node(if multi then "editor" else "input", { key = "entry", text = s.text, cursor = s.cursor,
+		maxLines = 12, placeholder = placeholder or "Type here", secret = secret })
+end
+local function choice(key, label, options, value)
+	return ui.node("select", { key = key, aria = label, options = options, value = value })
+end
+local function fieldControl(r, i, narrow)
+	local controls, hint = {}, r.summary
+	local key = "setting" .. i
+	if r.on ~= nil then
+		table.insert(controls, ui.node("switch", { key = key, aria = r.label, on = r.on }))
+		hint = hint or r.hint
+	elseif r.options then
+		local options, current = {}, nil
+		for j, value in r.options do
+			local label = if value == "" or value == "inherit" then r.fallback or "Profile default" else value:sub(1, 1):upper() .. value:sub(2)
+			if r.key == "defaultProject" and value ~= "" then label = value end
+			table.insert(options, { value = tostring(j), label = label })
+			if value == r.value then current = tostring(j) end
+		end
+		table.insert(controls, choice(key, r.label, options, current))
+		if r.key ~= "preset" and r.key ~= "defaultProject" then hint = nil end
+	elseif r.target or r.project then
+		return destination(r.label, hint, "field=" .. i, if r.remove then quiet("", "remove=" .. i, "trash", "Remove " .. r.label) else nil)
+	elseif not r.readonly then
+		if r.default then
+			hint = if r.value == "" then r.summary or r.default else r.value .. (if r.unit then " " .. r.unit else "")
+		end
+		if not r.undo then table.insert(controls, quiet("Edit", "field=" .. i, nil, "Edit " .. r.label)) end
+	end
+	if r.remove then
+		table.insert(controls, quiet(if r.undo then "Undo" else "", "remove=" .. i, if r.undo then "undo" else "trash", if r.undo then "Keep " .. r.label else "Remove " .. r.label))
+	end
+	if r.default then
+		if r.reset then
+			table.insert(controls, quiet("", "reset=" .. i, "undo", "Reset to " .. r.default))
+			hint = hint .. " · Default: " .. r.default
+		elseif r.on ~= nil then hint ..= " · Default: " .. r.default
+		else hint ..= " · Default" end
+	end
+	if hint and not r.default and not r.project then hint = shorten(hint, if narrow then 64 else 115) end
+	return row(r.label, hint, controls)
+end
+
+local function review(s, cx, add)
+	local form, narrow = s.form, cx.cols < 85
+	local name = form.fields.name.value
+	local mode = form.draft.mode
+	local head = { title(if name ~= "" then name else modes[mode]) }
+	if name ~= "" then table.insert(head, 1, avatar(name, form.fields.id.value)); table.insert(head, muted(modes[mode])) end
+	add(bar(head))
+	local nav, options, active = {}, {}, nil
+	for i, g in form.groups do
+		local id = "group" .. i
+		if form.group == g.name then active = id end
+		table.insert(nav, ui.node("item", { key = id, icon = g.icon, label = g.name, actions = { click = "group=" .. i } }))
+		table.insert(options, { value = id, label = g.name, icon = g.icon })
+	end
+	local body = {}
+	local function put(n) table.insert(body, n) end
+	local section = form.section
+	if section then
+		local heading = if form.project then form.project elseif section == "rerank" then "Reranker settings" else form.fields[section].label
+		local parent = if form.project then "Projects" elseif section == "rerank" then "Search" else form.group
+		put(bar({ back("up", if narrow then "Back" else parent), title(heading) }))
+	elseif not narrow then put(title(form.group)) end
+	if settings.collections[section] and not form.project then
+		local notes = { env = "Existing values stay hidden. Changes take effect after saving.", projects = "Each project opens in its own folder on this host.", roles = "Choose a model for each worker role. Other roles use the profile." }
+		put(muted(notes[section]))
+		put(bar({ button("Add " .. settings.collections[section], "add", "plus") }))
+	elseif section == "rerank" then put(muted("Uses the local reranker. Install it on the host before enabling."))
+	elseif not section and form.group == "Permissions" then put(muted("Controls model tool calls, not background tasks or operating system access."))
+	elseif not section and form.group == "Identity" and form.fields.id.value == "" then put(muted("Start with a display name. You can change the suggested ID until you save.")) end
+	local rows = {}
+	for i, r in settings.rows(form) do table.insert(rows, fieldControl(r, i, narrow)) end
+	put(ui.node("col", { gap = "none" }, rows))
+	local pane = ui.node("col", { gap = "md", grow = 1, basis = 0 }, body)
+	if narrow then
+		add(bar({ choice("sections", "Settings section", options, active) }))
+		for _, node in body do add(node) end
+	else
+		add(ui.node("row", { key = "panels", align = "start", gap = "lg" }, {
+			ui.node("list", { key = "sections", selected = "main.panels.sections." .. active, basis = 0.28, max = { w = "30ch" } }, nav), pane,
+		}))
+	end
+	local dock = { quiet("Cancel", "leave") }
+	if mode == "edit" then table.insert(dock, quiet("More", "botMenu", "more")) end
+	table.insert(dock, spacer())
+	local n = #settings.changes(form)
+	if not narrow and n > 0 then table.insert(dock, muted(if n == 1 then "1 change" else n .. " changes")) end
+	table.insert(dock, main("Review save", "check", "check"))
+	return dock
+end
+
+local function home(s, cx, add)
+	local narrow = cx.cols < 77
+	local head = { title("Bot Manager"), spacer(), quiet("", "home", "repeat", "Refresh bots"), main("New bot", "newBot", "plus") }
+	local archived, count = 0, 0
+	for _, b in s.list.bots do if b.archived then archived += 1 else count += 1 end end
+	local links = { quiet("Shared spaces", "spaces", "users") }
+	if archived > 0 then table.insert(links, quiet("Archived (" .. archived .. ")", "archived", "inbox")) end
+	if not narrow then table.insert(head, 3, table.remove(links, 1)) end
+	add(bar(head))
+	if s.notice then add(ui.text({ ui.span(s.notice, "success") })) end
+	if #links > 0 then add(bar(links)) end
+	if count == 0 then
+		add(ui.rule(""))
+		add(title("Create your first bot"))
+		add(muted("Describe a role, set it up yourself or start with a template. No project required."))
+		return
+	end
+	add(ui.rule(if count == 1 then "1 bot" else count .. " bots"))
+	for i, bot in s.list.bots do
+		if bot.archived then continue end
+		local meta = bot.id .. " · " .. bot.preset
+		if bot.id == s.list.defaultAgent then meta ..= " · Default bot" end
+		local name = ui.lines({ ui.text({ ui.span(bot.name, "strong") }), muted(meta) })
+		local identity = { avatar(bot.name, bot.id), name, spacer() }
+		local tools = ui.node("buttons", { label = "Manage " .. bot.name }, {
+			button("Sessions", "sessions=" .. i, "message"), button("Colleagues", "colleagues=" .. i, "users"),
+			button(if narrow then "" else "Settings", "edit=" .. i, "gear", nil, "Settings for " .. bot.name),
+		})
+		local open = button("Open", "open=" .. i, "play")
+		if narrow then
+			table.insert(identity, open)
+			add(ui.node("col", { gap = "sm" }, { ui.row(identity), bar({ tools }) }))
+		else
+			table.insert(identity, tools); table.insert(identity, open)
+			add(ui.row(identity))
+		end
+	end
+end
+
+local function view(s, cx)
+	local rows, dock = {}, {}
+	local function add(node) table.insert(rows, node) end
+	if s.busy then return { main = ui.col({ ui.progress(nil, s.busy) }) } end
+	if s.error then add(ui.text({ ui.span(s.error, "error") })) end
+	if s.page == "home" then home(s, cx, add)
+	elseif s.page == "menu" then
+		local menu = s.menu
+		add(title(menu.title))
+		if menu.detail then add(ui.text(menu.detail)) end
+		local items, commands = {}, {}
+		for i, item in menu.items do
+			local cmd, page = "menuItem=" .. i, item.action.page
+			if item.choice then
+				local c, options = item.choice, {}
+				for j, opt in c.options do table.insert(options, { value = tostring(j), label = opt.label }) end
+				local node = row(c.label, c.hint, { choice("menuChoice" .. i, c.label, options, tostring(c.selected + 1)) })
+				if cx.cols < 58 then node.p.variant = "stacked" end
+				table.insert(items, node)
+			elseif page == "decision" or page == "publish" or page == "archive" or page == "removeMember" or page == "saveMember" or page == "restore" then
+				local destructive = page == "archive" or page == "removeMember" or item.action.decision == "retract"
+				table.insert(commands, button(item.label, cmd, nil, if destructive then "danger" elseif item.action.decision == "reject" then "default" else "primary"))
+			else
+				table.insert(items, destination(item.label, item.detail, cmd))
+			end
+		end
+		if #items > 0 then add(ui.node("col", { gap = "xs" }, items)) end
+		if #commands > 0 then add(bar(commands)) end
+		if menu.input then
+			add(ui.text(menu.input.label)); add(entry(s, menu.input.multiline))
+			dock = { quiet("Cancel", "menuBack"), spacer(), main("Continue", "menuApply", "arrow-right") }
+		else
+			dock = { back("menuBack") }
+			if menu.back then table.insert(dock, quiet("All bots", "home", "grid")) end
+		end
+	elseif s.page == "newBot" then
+		add(title("New bot"))
+		add(bar({ main("AI interview", "ai", "sparkle"), button("Manual setup", "new", "sliders") }))
+		add(muted("Describe the role to OMP or choose the settings yourself. Review before saving."))
+		if #s.list.templates > 0 then add(ui.rule("From template")) end
+		for i, item in s.list.templates do
+			add(row(item.name, if item.id == "builtin:pm" then "Built in · Plans, decisions and progress" else item.id, { button("Use template", "fromTemplate=" .. i, "plus") }))
+		end
+		local heading = false
+		for i, b in s.list.bots do
+			if b.archived then continue end
+			if not heading then add(ui.rule("Duplicate a bot")); heading = true end
+			add(row(b.name, b.id, { quiet("Duplicate", "duplicate=" .. i, "copy") }))
+		end
+		dock = { back("home", "Bots") }
+	elseif s.page == "bot" then
+		add(title(s.bot.name))
+		add(bar({ button("Duplicate", "duplicate", "copy"), button("Save as template", "template", "save") }))
+		add(muted("Copies omit private SOUL, environment, history and workspace."))
+		add(ui.rule("")); add(row("Archive bot", "Hide this bot without stopping it or deleting its history.", { button("Archive", "archive", "inbox") }))
+		dock = { back("review", "Settings") }
+	elseif s.page == "archived" then
+		add(title("Archived bots"))
+		for i, b in s.list.bots do if b.archived then add(row(b.name, b.id, { button("Restore", "restore=" .. i, "undo") })) end end
+		dock = { back("home", "Bots") }
+	elseif s.page == "archive" or s.page == "restore" then
+		local label = if s.page == "archive" then "Archive" else "Restore"
+		add(title(label .. " " .. s.bot.name .. "?"))
+		add(muted("Conversations and memory stay intact. Running sessions are not interrupted."))
+		dock = { quiet("Cancel", if s.page == "archive" then "botMenu" else "archived"), spacer(), button(label, "confirm", nil, if s.page == "archive" then "danger" else "primary") }
+	elseif s.page == "review" then dock = review(s, cx, add)
+	elseif s.page == "models" then
+		add(title("Choose a model")); add(ui.node("input", { key = "entry", icon = "search", text = s.text, cursor = s.cursor, placeholder = "Filter models" }))
+		local matches = {}
+		for i, model in s.models do
+			if model:lower():find(s.text:lower(), 1, true) then table.insert(matches, ui.node("item", { key = "model" .. i, label = model, icon = "sparkle" })) end
+		end
+		add(ui.node("list", { key = "models", filter = s.text, empty = if #s.models == 0 then "No models available. Go back to enter a model ID or use the profile default." else "No matches. Try another name.", virtual = true }, matches))
+		dock = { back("modelBack") }
+	elseif s.page == "field" or s.page == "interview" then
+		local r = s.editor
+		add(title(if r then r.label else "AI interview"))
+		if not r then add(ui.text(s.question)) elseif r.hint then add(muted(r.hint)) end
+		if r and r.key == "model" then add(bar({ button("Browse models", "browse", "search"), quiet("Use profile default", "inherit") })) end
+		add(entry(s, not r or r.multiline, if r then r.default else "Describe what you need", r and r.secret))
+		dock = { quiet("Cancel", if r then "cancelField" else "newBot"), spacer(), main(if not r then "Send" elseif r.nextStep then "Continue" else "Apply", "apply", if r then "check" else "send") }
+	elseif s.page == "check" or s.page == "discard" then
+		local save = s.page == "check"
+		local f = s.form.fields
+		add(title(if save then "Save " .. f.name.value .. "?" else "Discard changes?"))
+		if save then
+			add(ui.kv({ { "ID", f.id.value }, { "Model", if f.model.value ~= "" then f.model.value else "Profile default" }, { "Tool access", f.preset.value } }))
+		end
+		local changed = settings.changes(s.form)
+		if #changed > 0 then add(ui.text("Changed: " .. table.concat(changed, ", "))) end
+		add(muted(if save then "Save on the connected host. Changes apply on the next launch." else "Unsaved edits will be lost."))
+		dock = { back("review"), spacer(), button(if save then "Save" else "Discard", if save then "save" else "home", nil, if save then "primary" else "danger") }
+	end
+	return { main = ui.node("col", { gap = "md" }, rows), dock = if #dock > 0 then ui.col({ bar(dock) }) else nil }
+end
+return view

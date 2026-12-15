@@ -68,11 +68,13 @@ function membership(a: MenuAction, space: Space): Menu {
 	if (override) m.mode = mode(override);
 	const draft = { page: "member", agent, space: space.id, revision, read: String(m.read), contribute: String(m.contribute), mode: m.mode ?? "" };
 	const title = `${agent} in ${space.name}`;
+	const limits = (key: "read" | "contribute") => levels.map((label, i) => item(label, { ...draft, [key]: String(i) }, access[i]));
+	const publishing = () => [item(`Space default (${space.mode})`, { ...draft, mode: "" }, modes[space.mode]), ...Object.entries(modes).map(([key, text]) => item(key, { ...draft, mode: key }, text))];
 	if (page === "limit") {
 		const key = a.key === "read" ? "read" : "contribute";
-		return { title: `${title} · ${key}`, back: draft, items: levels.map((label, i) => item(label, { ...draft, [key]: String(i) }, access[i])) };
+		return { title: `${title} · ${key}`, back: draft, items: limits(key) };
 	}
-	if (page === "override") return { title, back: draft, items: [item("Space default", { ...draft, mode: "" }, modes[space.mode]), ...Object.entries(modes).map(([key, text]) => item(key, { ...draft, mode: key }, text))] };
+	if (page === "override") return { title, back: draft, items: publishing() };
 	if (page === "saveMember") {
 		agentConfig(agent);
 		setMember(space.id, agent, m);
@@ -80,10 +82,16 @@ function membership(a: MenuAction, space: Space): Menu {
 	}
 	if (page === "removeCheck") return { title: `Remove ${agent} from ${space.name}?`, detail: warning, back: draft, items: [item("Remove member", { ...draft, page: "removeMember" })] };
 	const pairs = Object.entries(space.members).filter(([id]) => id !== agent).map(([id, other]) => `${id}: read up to ${levels[Math.min(other.contribute, m.read)]}, share up to ${levels[Math.min(other.read, m.contribute)]}`);
-	return { title, back, detail: [current ? `Now: ${describe(current, space)}` : "Not a member yet.", `After save: ${describe(m, space)}`, `Read: ${access[m.read]} Share: ${access[m.contribute]}`, modes[m.mode ?? space.mode], ...pairs, "The item's level also limits access. Only chats created in this space participate.", warning].join("\n"), items: [
-		item(`Read: ${levels[m.read]}`, { ...draft, page: "limit", key: "read" }),
-		item(`Contribute: ${levels[m.contribute]}`, { ...draft, page: "limit", key: "contribute" }),
-		item(`Publishing: ${m.mode ?? "default"}`, { ...draft, page: "override" }),
+	const levelChoice = (key: "read" | "contribute", label: string) => ({
+		...item(`${label}: ${levels[m[key]]}`, { ...draft, page: "limit", key }),
+		choice: { label, hint: access[m[key]]!, selected: m[key], options: limits(key) },
+	});
+	const options = publishing();
+	return { title, back, detail: [current ? `Now: ${describe(current, space)}` : "Not a member yet.", `After save: ${describe(m, space)}`, ...pairs, "The item's level also limits access. Only chats created in this space participate.", warning].join("\n"), items: [
+		levelChoice("read", "Read"),
+		levelChoice("contribute", "Contribute"),
+		{ ...item(`Publishing: ${m.mode ?? "default"}`, { ...draft, page: "override" }, modes[m.mode ?? space.mode]),
+			choice: { label: "Publishing", hint: modes[m.mode ?? space.mode], selected: options.findIndex(o => o.action.mode === draft.mode), options } },
 		item(current ? "Save permissions" : "Add member", { ...draft, page: "saveMember" }),
 		...(current ? [item("Remove member…", { ...draft, page: "removeCheck" })] : []),
 	] };

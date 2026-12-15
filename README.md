@@ -18,9 +18,9 @@ cd omp-bots
 
 No systemd user service? Use `./install.sh --no-broker` instead and sign in under the bot's profile after saving. See [installation options](docs/installation.md).
 
-The first interactive install opens an **empty Bot Manager**. Choose **New bot → Manual setup** or **AI interview**. No project is required. The first bot you save becomes your default. Run `~/.local/bin/omp-bots` to open it, or `~/.local/bin/omp-bots bots` to return to the manager.
+The first interactive install opens Bot Manager with **zero bots**. Choose **New bot → Manual setup**, **AI interview**, or **From template → [Project Manager](docs/examples.md#project-manager-plan-a-print-release)**. No project is required. The first bot you save becomes your default. Run `~/.local/bin/omp-bots` to open it, or `~/.local/bin/omp-bots bots` to return to the manager.
 
-**[Create your first bot](docs/getting-started.md)** · [Try three worked examples](docs/examples.md)
+**[Create your first bot](docs/getting-started.md)** · [Try four worked examples](docs/examples.md)
 
 ## Guides
 

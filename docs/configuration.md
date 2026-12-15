@@ -82,7 +82,7 @@ login`), and set the same `GLAB_CONFIG_DIR` under the agent's `env`. `omp-bots d
 
 ## Memory and context
 
-Each field below accepts a JSON **object of overrides**, not the entire catalog. Use booleans, not strings such as `"false"`. See [memory](memory.md) for the effect of each subsystem.
+Tern shows individual controls with defaults. In OMP and the shell each field below accepts a JSON **object of overrides**, not the entire catalog. Use booleans, not strings such as `"false"`. See [memory](memory.md) for the effect of each subsystem.
 
 | Object | Defaults and units |
 | --- | --- |

@@ -54,6 +54,30 @@ test("a projectless bot gets its own profile, identity and resumable session thr
 	expect(fs.readdirSync(path.join(fx.state, "backups")).length).toBe(3);
 });
 
+test("the built-in PM is opt-in, editable and independent of a saved pm template", () => {
+	const list = api({ op: "list" });
+	expect(list.bots).toEqual([]);
+	const pm = list.templates!.find(t => t.name === "Project Manager")!;
+	const draft = api({ op: "draft", mode: "fromTemplate", source: pm.id }).draft!;
+	expect(fs.existsSync(fx.config)).toBe(false);
+	expect(fs.existsSync(path.join(fx.home, ".omp/profiles/pm"))).toBe(false);
+	api({ op: "save", draft: fill(draft, { id: "studio-pm", name: "Studio lead" }) });
+	expect(run(["run", "--agent", "studio-pm"]).status).toBe(0);
+	const cfg = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+	expect(cfg.agents["studio-pm"]).toMatchObject({ preset: "assisted", projects: {} });
+	expect(cfg.templates).toBeUndefined();
+	const identity = fs.readFileSync(path.join(fx.home, ".omp/profiles/studio-pm/agent/APPEND_SYSTEM.md"), "utf8");
+	expect(identity).toContain("Studio lead");
+	expect(identity).toContain("project manager");
+	expect(identity).toContain("acceptance criteria");
+	const custom = api({ op: "draft", mode: "template", source: "studio-pm" }).draft!;
+	api({ op: "save", draft: fill(custom, { id: "pm", name: "My PM", instructions: "My own workflow." }) });
+	expect(api({ op: "list" }).templates).toEqual(expect.arrayContaining([pm, { id: "pm", name: "My PM" }]));
+	const role = (source: string) => api({ op: "draft", mode: "fromTemplate", source }).draft!.fields.find(f => f.key === "instructions")!.value;
+	expect(role("pm")).toBe("My own workflow.");
+	expect(role(pm.id)).toContain("project manager");
+});
+
 test("duplicates and reusable templates project public fields without copying SOUL, secrets, workspace, memory or session pointers", () => {
 	create();
 	run(["run"]);
@@ -189,7 +213,11 @@ test("host-issued sharing actions preview ceilings, bind approvals to revisions 
 	expect(draft.detail).toContain("Read: Off · Contribute: Off");
 	const limited = choose(choose(draft, "Contribute: Off"), "Knowledge");
 	const override = choose(choose(limited, "Publishing: default"), "approval");
-	expect(override.detail).toContain("Approval:");
+	const publishing = override.items.find(i => i.choice?.label === "Publishing")!.choice!;
+	expect(publishing.options[publishing.selected]?.label).toBe("approval");
+	const inherited = menu(publishing.options[0]!.action);
+	expect(inherited.detail).toContain("default (curated)");
+	expect(inherited.detail).toContain("Contribute: Knowledge");
 	const saved = choose(override, "Add member");
 	expect(saved.items[0]?.detail).toContain("Contribute: Knowledge");
 	expect(() => choose(draft, "Add member")).toThrow("Permissions changed");

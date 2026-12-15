@@ -8,6 +8,12 @@ import { apply, fields, portable } from "./fields";
 import type { Draft, Message, Mode, Request, Result } from "./protocol";
 
 const app = path.resolve(import.meta.dir, "../..");
+// The colon keeps bundled IDs outside the namespace of user-created templates.
+const pmTemplate = {
+	id: "builtin:pm",
+	name: "Project Manager",
+	instructions: "Act as the project manager. Turn the agreed goal into milestones with owners, dependencies and acceptance criteria. Flag missing owners, deadlines and decisions rather than inventing them. Distinguish proposals from approved work. Verify progress against current evidence before reporting what is done, blocked and next. A request for a plan or status does not authorize execution.",
+};
 function read(file: string) {
 	try { return fs.readFileSync(file, "utf8"); }
 	catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw e; }
@@ -30,7 +36,12 @@ function prepare(s: Snapshot, mode: Mode, source?: string) {
 	let originalSoul: string | undefined;
 	let agent: AgentConfig = { name: "", projects: {}, preset: "assisted" };
 	let id = "", soul = "", revision = s.revision;
-	if (mode !== "new") {
+	const bundledPM = mode === "fromTemplate" && source === pmTemplate.id;
+	if (bundledPM) {
+		id = "pm";
+		agent.name = pmTemplate.name;
+		agent.instructions = pmTemplate.instructions;
+	} else if (mode !== "new") {
 		const collection = mode === "fromTemplate" ? s.config.templates : s.config.agents;
 		if (!source || !collection || !Object.hasOwn(collection, source)) throw new Error("Bot or template no longer available. Refresh the list.");
 		const original = collection[source]!;
@@ -48,7 +59,7 @@ function prepare(s: Snapshot, mode: Mode, source?: string) {
 	}
 	if (mode !== "edit" && mode !== "template") {
 		agent.template = "general";
-		soul = fs.readFileSync(path.join(app, "agents/general/SOUL.md"), "utf8");
+		soul = fs.readFileSync(path.join(app, "agents", bundledPM ? "pm" : "general", "SOUL.md"), "utf8");
 	}
 	const draft: Draft = { mode, source, revision, fields: fields(mode, id, agent, soul) };
 	return { draft, agent, originalSoul };
@@ -189,8 +200,16 @@ export async function request(input: Request): Promise<Result> {
 		}
 		case "list": {
 			const { config, revision } = snapshot();
-			return { revision, bots: Object.entries(config.agents).map(([id, a]) => ({ id, name: a.name, archived: !!a.archived })),
-				templates: Object.entries(config.templates ?? {}).map(([id, a]) => ({ id, name: a.name })) };
+			const bots = Object.entries(config.agents).map(([id, a]) => ({ id, name: a.name, archived: !!a.archived, preset: a.preset ?? "autonomous" }));
+			let defaultAgent: string | undefined;
+			for (const bot of bots) {
+				if (bot.archived) continue;
+				if (bot.id === config.defaultAgent) { defaultAgent = bot.id; break; }
+				if (!defaultAgent || bot.id < defaultAgent) defaultAgent = bot.id;
+			}
+			return { revision, bots, defaultAgent,
+				templates: [{ id: pmTemplate.id, name: pmTemplate.name },
+					...Object.entries(config.templates ?? {}).map(([id, a]) => ({ id, name: a.name }))] };
 		}
 		case "models": return availableModels(input.source);
 		case "ai": return interview(input.messages);

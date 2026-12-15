@@ -25,14 +25,14 @@ Private and named-space notes live under the state directory, outside this vault
 
 - **Fixed context:** owner preferences and project rules are loaded for the conversation. Keep rules short; list background reading under `docs` instead.
 - **Automatic recall:** a small selection of relevant hits can accompany each message. A weak match may return nothing. For a source check, give a bot with search tools this request: “Search project notes for the print deadline and quote the original source. If there isn't one, say so.” `brain_search` finds candidates; `brain_recall` reads the evidence.
-- **Note-taker:** after enough new activity and idle time, a separate model can record work and propose memories. This can cost model calls. Under **Memory and context → Note-taker**, enter `{"enabled":false}` to disable it. This doesn't disable session storage or search.
+- **Note-taker:** after enough new activity and idle time, a separate model can record work and propose memories. This can cost model calls. Under **Memory and context → Note-taker**, turn off **Take notes** in Tern or enter `{"enabled":false}` in OMP or the shell. This doesn't disable session storage or search.
 - **Long conversations:** the context engine can shorten older tool output in the model's view and use notes for compaction. Don't rely on the visible context as an exact archive.
 
 See [configuration defaults](configuration.md#memory-and-context) and [scope boundaries](sessions.md).
 
 ## Search options
 
-In **Memory and context → Search and recall**, enter overrides only. For example, to turn on both options:
+In Tern, open **Memory and context → Search and recall** and switch on **Date-aware search** or **Local reranking**. In OMP or the shell, enter only the overrides. For example, to enable both:
 
 ```json
 {"temporal": true, "rerank": true}
