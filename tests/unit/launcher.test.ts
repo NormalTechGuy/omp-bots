@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type Fixture, launcher, makeFixture, REPO } from "./launcher-fixture";
+import { createChat } from "../../src/sessions/registry";
 
 let fx: Fixture;
 afterEach(() => fx?.cleanup());
@@ -102,6 +103,87 @@ describe("omp-bots run", () => {
 		expect(JSON.parse(launcher(fx, ["status", "--json"]).stdout).running).toBe(false);
 	});
 
+	for (const project of ["alpha", ""]) {
+		test(`independent opens and racing writers ${project || "without a project"}`, async () => {
+			fx = makeFixture();
+			if (!project) {
+				const cfg = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+				delete cfg.agents.pm.projects;
+				delete cfg.agents.pm.defaultProject;
+				fs.writeFileSync(fx.config, JSON.stringify(cfg));
+			}
+			expect(launcher(fx, []).status).toBe(0);
+			const id = readPointer(project || "_general").sessionId!;
+			const open = (args: string[], pane: string) => Bun.spawn(["bash", path.join(REPO, "bin", "omp-bots"), ...args], {
+				env: fx.env({ FAKE_OMP_SLEEP: "30", OMP_BOTS_PANE: pane }), stdout: "pipe", stderr: "ignore",
+			});
+			const racers = [open(["--session", id], "one"), open(["--session", id], "two")];
+			const sibling = open(["--new"], "three");
+			try {
+				expect(await Promise.race(racers.map(p => p.exited))).toBe(3);
+				await Promise.all([...racers, sibling].map(p => p.stdout.getReader().read()));
+				const listed = JSON.parse(launcher(fx, ["sessions", "--json"]).stdout) as { id: string; running: boolean; pane: string }[];
+				expect(listed).toHaveLength(2);
+				expect(listed.every(row => row.running)).toBe(true);
+				expect(listed.find(row => row.id !== id)?.pane).toBe("three");
+				const status = JSON.parse(launcher(fx, ["status", "--session", id, "--json"]).stdout);
+				expect(status).toMatchObject({ running: true, sessionId: id, project });
+				expect(["one", "two"]).toContain(status.pane);
+				expect(fx.agentRuns()).toHaveLength(3);
+			} finally {
+				for (const child of [...racers, sibling]) if (child.exitCode === null) child.kill();
+				await Promise.all([...racers, sibling].map(p => p.exited));
+			}
+			expect(launcher(fx, ["run", "--session", id]).status).toBe(0);
+			expect(launcher(fx, []).status).toBe(0);
+			expect(fx.agentRuns().at(-1)?.argv.slice(-2)).toEqual(["--session-id", id]);
+		});
+	}
+
+	test("an explicit session resolves its own project and refuses conflicting project selection", () => {
+		fx = makeFixture();
+		expect(launcher(fx, ["--project", "beta"]).status).toBe(0);
+		const id = readPointer("beta").sessionId!;
+		expect(launcher(fx, ["--session", id]).status).toBe(0);
+		expect(fx.agentRuns().at(-1)?.argv.slice(2, 4)).toEqual(["--cwd", fx.projects.beta]);
+		expect(launcher(fx, ["--session", id, "--project", "alpha"]).status).toBe(1);
+		expect(launcher(fx, ["--session", "missing"]).status).toBe(1);
+		expect(fx.agentRuns()).toHaveLength(2);
+	});
+
+	test("a legacy live flock blocks any same-project writer, even --new", async () => {
+		fx = makeFixture();
+		const dir = path.join(fx.state, "pm");
+		fs.mkdirSync(dir, { recursive: true });
+		const previous = { HOME: process.env.HOME, OMP_BOTS_CONFIG: process.env.OMP_BOTS_CONFIG, OMP_BOTS_STATE_DIR: process.env.OMP_BOTS_STATE_DIR };
+		const scoped: string[] = [];
+		try {
+			Object.assign(process.env, { HOME: fx.home, OMP_BOTS_CONFIG: fx.config, OMP_BOTS_STATE_DIR: fx.state });
+			for (const scope of ["private", "team"]) scoped.push(createChat("pm", "beta", scope, scope).id);
+		} finally {
+			for (const [k, v] of Object.entries(previous)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+		const lock = Bun.spawn(["flock", "-F", path.join(dir, "alpha.lock"), "bash", "-c", "echo ready; exec sleep 30"], { stdout: "pipe" });
+		try {
+			await lock.stdout.getReader().read();
+			expect(launcher(fx, ["--new"]).status).toBe(3);
+			expect(JSON.parse(launcher(fx, ["status", "--json"]).stdout).running).toBe(true);
+			expect(fx.agentRuns()).toHaveLength(0);
+			for (const id of scoped) {
+				const res = launcher(fx, ["--session", id]);
+				expect(res.status).toBe(3);
+				expect(res.stderr).toContain("entire history");
+			}
+			expect(launcher(fx, ["--project", "beta", "--new"]).status).toBe(0);
+		} finally {
+			lock.kill();
+			await lock.exited;
+		}
+	});
+
 	test("refuses with exit 3 when another omp process holds the session lease", () => {
 		fx = makeFixture();
 		expect(launcher(fx, ["run"]).status).toBe(0);
@@ -135,6 +217,28 @@ describe("omp-bots run", () => {
 		expect(launcher(fx, ["run", "--resume", "/tmp/some-session.jsonl"]).status).toBe(0);
 		expect(fx.agentRuns()[0]?.argv.slice(-2)).toEqual(["--resume", "/tmp/some-session.jsonl"]);
 		expect(fs.existsSync(path.join(fx.state, "pm", "alpha.json"))).toBe(false);
+	});
+
+	test("Tern restore selects the journal reached after a switch, not the launch command's old ID", () => {
+		fx = makeFixture();
+		expect(launcher(fx, []).status).toBe(0);
+		const old = readPointer("alpha").sessionId!;
+		const file = path.join(fx.root, "switched.jsonl");
+		const id = crypto.randomUUID();
+		fs.writeFileSync(file, JSON.stringify({ type: "session", id, cwd: fx.projects.alpha }) + "\n");
+		expect(launcher(fx, ["--session", old, "--restore", file]).status).toBe(0);
+		expect(readPointer("alpha")).toMatchObject({ sessionId: id, sessionFile: file });
+		expect(fx.agentRuns().at(-1)?.argv.slice(-2)).toEqual(["--restore", file]);
+	});
+
+	test("an ephemeral conversation neither claims nor replaces the selected chat", () => {
+		fx = makeFixture();
+		expect(launcher(fx, []).status).toBe(0);
+		const before = readPointer("alpha");
+		expect(launcher(fx, ["--new", "--", "--no-session"]).status).toBe(0);
+		expect(fx.agentRuns().at(-1)?.argv).not.toContain("--session-id");
+		expect(readPointer("alpha")).toEqual(before);
+		expect(JSON.parse(launcher(fx, ["sessions", "--json"]).stdout)).toHaveLength(1);
 	});
 
 	test("an unknown project fails clearly and starts nothing", () => {

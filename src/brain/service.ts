@@ -14,13 +14,16 @@ import {
 	docUnits,
 	entryUnit,
 	isMissing,
+	journalUnits,
+	type LibraryNote,
 	noteUnits,
 	parseSessionLine,
 	readLineAt,
+	sessionFiles,
 	type SessionRead,
-	sessionUnits,
+	withJournal,
 } from "./adapters";
-import { type BrainIndex, unitHash } from "./index";
+import { type BrainIndex, type FileState, unitHash } from "./index";
 import { PAIR_EXCERPT_CHARS } from "./rerank";
 import { queryTerms } from "./tokenize";
 
@@ -58,6 +61,10 @@ export interface ContextServiceOptions {
 	agentFolder: string;
 	/** omp session directories to index (every *.jsonl below, subagent folders excluded). */
 	sessionsDirs: string[];
+	/** Session authorization for journals and observer notes. Missing or failed decisions deny access. */
+	allowSession?: (id: string, automatic: boolean) => boolean;
+	/** Registry project, "" for an unassigned chat, undefined for legacy cwd lookup. */
+	sessionProject?: (id: string) => string | undefined;
 	/** Projects: repository path (`~` allowed) and repo-relative globs of documents to index. */
 	projects: Record<string, { path: string; docs?: string[] }>;
 	/** Default project for searches that name none. */
@@ -81,16 +88,16 @@ function statFile(file: string): fs.Stats | undefined {
 }
 
 /** sha256 of the MARK_BYTES bytes before `end` in a file. */
-function fingerprint(file: string, end: number): string {
+function fingerprint(fd: number, end: number): string {
 	const start = Math.max(0, end - MARK_BYTES);
 	const buf = Buffer.alloc(end - start);
-	const fd = fs.openSync(file, "r");
-	try {
-		fs.readSync(fd, buf, 0, buf.length, start);
-	} finally {
-		fs.closeSync(fd);
-	}
+	fs.readSync(fd, buf, 0, buf.length, start);
 	return createHash("sha256").update(buf).digest("hex");
+}
+
+function unchanged(file: string, st: fs.Stats): boolean {
+	const now = statFile(file);
+	return !!now && now.ino === st.ino && now.dev === st.dev && now.size === st.size && now.ctimeMs === st.ctimeMs && now.mtimeMs === st.mtimeMs;
 }
 
 function realOrResolved(p: string): string {
@@ -119,6 +126,8 @@ export class ContextService {
 	readonly #lib: LibraryReader;
 	readonly #agentFolder: string;
 	readonly #sessionsDirs: string[];
+	readonly #allowSession: ContextServiceOptions["allowSession"];
+	readonly #sessionProject: ContextServiceOptions["sessionProject"];
 	readonly #projects: { id: string; root: string; docs: string[] }[];
 	readonly #currentProject: string | undefined;
 	/**
@@ -139,6 +148,8 @@ export class ContextService {
 		this.#lib = opts.lib;
 		this.#agentFolder = opts.agentFolder;
 		this.#sessionsDirs = opts.sessionsDirs;
+		this.#allowSession = opts.allowSession;
+		this.#sessionProject = opts.sessionProject;
 		this.#projects = Object.entries(opts.projects).map(([id, p]) => ({ id, root: realOrResolved(expandHome(p.path)), docs: p.docs ?? [] }));
 		this.#currentProject = opts.currentProject;
 		this.#unindexed = new Set([`${opts.agentFolder}/Inbox.md`, `${opts.agentFolder}/SOUL.md`, "_shared/Owner.md"]);
@@ -157,6 +168,39 @@ export class ContextService {
 		this.#projectOfCwd.set(cwd, best?.id);
 		return best?.id;
 	};
+
+	readonly #allowed = (id: string, automatic = false): boolean => {
+		if (!id) return false;
+		if (!this.#allowSession) return true;
+		try {
+			return this.#allowSession(id, automatic) === true;
+		} catch {
+			// A policy read failure is not permission to index or to reveal a cached hit.
+			return false;
+		}
+	};
+
+	#project(id: string, cwd: string): string | undefined {
+		return (this.#sessionProject?.(id) ?? this.#projectOf(cwd)) || undefined;
+	}
+
+	#noteDrafts(note: LibraryNote | undefined, rel: string): UnitDraft[] {
+		if (!note) return [];
+		if (this.#allowSession && rel.startsWith(`${this.#agentFolder}/Sessions/`)) {
+			const id = note.fm?.session;
+			if (note.error || typeof id !== "string" || !this.#allowed(id)) return [];
+		}
+		const drafts = noteUnits(note, rel, this.#agentFolder);
+		const id = drafts[0]?.sessionId;
+		const project = id && this.#sessionProject?.(id);
+		if (project !== undefined) {
+			for (const d of drafts) {
+				if (project) d.project = project;
+				else delete d.project;
+			}
+		}
+		return drafts;
+	}
 
 	// ---- reconcile ------------------------------------------------------------------------
 
@@ -197,7 +241,7 @@ export class ContextService {
 		await this.#reconcileLibrary(report);
 		await this.#reconcileSessions(report);
 		await this.#reconcileDocs(report);
-		await this.#backfillVectors();
+		this.#backfillVectors();
 		report.ms = Math.round(performance.now() - t0);
 		return report;
 	}
@@ -210,96 +254,73 @@ export class ContextService {
 			rel => !this.#unindexed.has(rel),
 		);
 		for (const rel of rels) {
-			const st = statFile(path.join(this.#lib.root, rel));
+			const file = path.join(this.#lib.root, rel);
+			const st = statFile(file);
 			if (!st) continue;
-			seen.add(rel);
 			const prev = known.get(rel);
-			if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) continue;
-			const note = this.#lib.read(rel);
-			const r = await index.replacePath("library", rel, note ? noteUnits(note, rel, this.#agentFolder) : []);
-			report.removed += r.removed;
+			if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
+				if (!this.#allowSession || !rel.startsWith(`${this.#agentFolder}/Sessions/`) || (prev.sessionId && this.#allowed(prev.sessionId))) seen.add(rel);
+				continue;
+			}
+			const drafts = this.#noteDrafts(this.#lib.read(rel), rel);
+			if (!drafts.length) continue;
+			seen.add(rel);
+			const sessionId = drafts[0]?.sessionId;
+			report.removed += index.syncFile(
+				{ source: "library", path: rel, project: "", size: st.size, mtimeMs: st.mtimeMs, ...(sessionId ? { sessionId } : {}) },
+				drafts, () => unchanged(file, st) && (!sessionId || this.#allowed(sessionId)),
+			);
 			report.library++;
-			index.setFile({ source: "library", path: rel, project: "", size: st.size, mtimeMs: st.mtimeMs });
 			await this.#breathe();
 		}
 		for (const f of known.values()) {
 			if (seen.has(f.path)) continue;
-			report.removed += (await index.replacePath("library", f.path, [])).removed;
-			index.dropFile("library", f.path, "");
+			report.removed += index.forget(f);
 		}
-	}
-
-	/** Session journals under the sessions dirs; a folder named like a journal (without .jsonl) holds its subagents and is skipped. */
-	#sessionFiles(): string[] {
-		const out: string[] = [];
-		const walk = (dir: string): void => {
-			let entries: fs.Dirent[];
-			try {
-				entries = fs.readdirSync(dir, { withFileTypes: true });
-			} catch (err) {
-				if (isMissing(err)) return;
-				throw err;
-			}
-			const names = new Set(entries.map(e => e.name));
-			for (const e of entries) {
-				const full = path.join(dir, e.name);
-				if (e.isDirectory()) {
-					if (!names.has(`${e.name}.jsonl`)) walk(full);
-				} else if (e.isFile() && e.name.endsWith(".jsonl")) {
-					out.push(full);
-				}
-			}
-		};
-		for (const d of this.#sessionsDirs) walk(d);
-		return out.sort();
 	}
 
 	async #reconcileSessions(report: ReconcileReport): Promise<void> {
 		const index = this.#index;
 		const known = new Map(index.files("session").map(f => [f.path, f]));
-		const seen = new Set<string>();
-		for (const file of this.#sessionFiles()) {
+		for (const file of sessionFiles(this.#sessionsDirs)) {
 			const st = statFile(file);
 			if (!st) continue;
-			seen.add(file);
 			const prev = known.get(file);
-			const sameProject = prev !== undefined && (this.#projectOf(prev.cwd ?? "") ?? "") === prev.sessionProject;
-			if (prev && sameProject && prev.size === st.size && prev.mtimeMs === st.mtimeMs) continue;
-			let read: SessionRead | undefined;
-			if (prev?.endOffset !== undefined && sameProject && st.size >= prev.endOffset && prev.mark === fingerprint(file, prev.endOffset)) {
-				const tail = sessionUnits(file, { projectOf: this.#projectOf, fromOffset: prev.endOffset });
-				if (tail.cwd === prev.cwd) {
-					await index.upsert(tail.units);
-					read = tail;
+			if (prev?.sessionId && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
+				if (!this.#allowed(prev.sessionId)) continue;
+				if ((this.#project(prev.sessionId, prev.cwd ?? "") ?? "") === prev.sessionProject) {
+					known.delete(file);
+					continue;
 				}
 			}
-			if (!read) {
-				read = sessionUnits(file, { projectOf: this.#projectOf });
-				report.removed += (await index.replacePath("session", file, read.units)).removed;
-			}
-			this.#rememberSession(file, st, read);
-			report.sessions++;
+			withJournal(file, (fd, header) => {
+				if (!this.#allowed(header.sessionId)) return;
+				known.delete(file);
+				const project = this.#project(header.sessionId, header.cwd);
+				const append = prev?.endOffset !== undefined && prev.sessionId === header.sessionId && prev.cwd === header.cwd
+					&& prev.sessionProject === (project ?? "") && st.size >= prev.endOffset && prev.mark === fingerprint(fd, prev.endOffset);
+				const read = journalUnits(file, fd, header, project, append ? prev.endOffset : 0);
+				report.removed += this.#rememberSession(file, fd, st, read, project, append ? prev : undefined);
+				report.sessions++;
+			});
 			await this.#breathe();
 		}
-		for (const f of known.values()) {
-			if (seen.has(f.path)) continue;
-			report.removed += (await index.replacePath("session", f.path, [])).removed;
-			index.dropFile("session", f.path, "");
-		}
+		for (const f of known.values()) report.removed += index.forget(f);
 	}
 
-	#rememberSession(file: string, st: fs.Stats, read: SessionRead): void {
-		this.#index.setFile({
+	#rememberSession(file: string, fd: number, st: fs.Stats, read: SessionRead, project: string | undefined, append?: FileState): number {
+		return this.#index.syncFile({
 			source: "session",
 			path: file,
 			project: "",
 			size: st.size,
 			mtimeMs: st.mtimeMs,
 			endOffset: read.endOffset,
-			mark: fingerprint(file, read.endOffset),
+			mark: fingerprint(fd, read.endOffset),
 			cwd: read.cwd,
-			sessionProject: this.#projectOf(read.cwd) ?? "",
-		});
+			sessionId: read.sessionId,
+			sessionProject: project ?? "",
+		}, read.units, () => unchanged(file, st) && this.#allowed(read.sessionId), append);
 	}
 
 	async #reconcileDocs(report: ReconcileReport): Promise<void> {
@@ -323,8 +344,10 @@ export class ContextService {
 					seen.add(key);
 					const prev = known.get(key);
 					if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) continue;
-					report.removed += (await index.replacePath("doc", rel, docUnits(p.id, p.root, rel), p.id)).removed;
-					index.setFile({ source: "doc", path: rel, project: p.id, size: st.size, mtimeMs: st.mtimeMs });
+					report.removed += index.syncFile(
+						{ source: "doc", path: rel, project: p.id, size: st.size, mtimeMs: st.mtimeMs },
+						docUnits(p.id, p.root, rel), () => unchanged(path.join(p.root, rel), st),
+					);
 					report.docs++;
 					await this.#breathe();
 				}
@@ -332,93 +355,84 @@ export class ContextService {
 		}
 		for (const [key, f] of known) {
 			if (seen.has(key)) continue;
-			report.removed += (await index.replacePath("doc", f.path, [], f.project)).removed;
-			index.dropFile("doc", f.path, f.project);
+			report.removed += index.forget(f);
 		}
 	}
 
-	/** Re-read units that lack a vector and upsert them, which queues their embeddings. */
-	async #backfillVectors(): Promise<void> {
+	/** Re-read missing vectors without writing stale drafts back over another writer's units. */
+	#backfillVectors(): void {
 		const missing = this.#index.missingVectors(BACKFILL_UNITS, this.#backfillAfter);
 		this.#backfillAfter = missing.length < BACKFILL_UNITS ? 0 : (missing[missing.length - 1]?.rowid ?? 0);
 		const cache = new Map<string, Fresh[]>();
-		const drafts: UnitDraft[] = [];
-		for (const unit of missing) {
-			const fresh = await this.#reread(unit, cache, false);
-			if (fresh) drafts.push(fresh.draft);
-		}
-		if (drafts.length) await this.#index.upsert(drafts);
+		this.#index.backfill(missing, unit => this.#reread(unit, cache, false)?.draft);
 	}
 
 	// ---- fresh re-read ----------------------------------------------------------------------
 
-	/**
-	 * Re-read a unit from its source. With `reindex`, a source that changed is
-	 * re-indexed (its whole path) and a vanished one removed. `cache` shares
-	 * reads of one file between the units of one call.
-	 */
-	async #reread(unit: Unit, cache: Map<string, Fresh[]>, reindex: boolean): Promise<Fresh | undefined> {
+	#reread(unit: Unit, cache: Map<string, Fresh[]>, reindex: boolean): Fresh | undefined {
 		if (unit.source === "session") return this.#rereadSession(unit, cache, reindex);
+		if (unit.kind === "session-note" && this.#allowSession && (!unit.sessionId || !this.#allowed(unit.sessionId))) return undefined;
 		const key = `${unit.source}\u0000${unit.project ?? ""}\u0000${unit.path}`;
 		let all = cache.get(key);
 		if (!all) {
-			all = this.#readPath(unit);
+			const library = unit.source === "library";
+			const project = library ? "" : unit.project;
+			if (project === undefined) return undefined;
+			const root = library ? this.#lib.root : this.#projects.find(p => p.id === project)?.root;
+			if (!root) return undefined;
+			const file = path.join(root, unit.path);
+			const st = statFile(file);
+			const note = library && st ? this.#lib.read(unit.path) : undefined;
+			const basis = note?.error ? undefined : MEMORY_BASES.find(b => b === note?.fm?.basis);
+			const drafts = library ? this.#noteDrafts(note, unit.path) : docUnits(project, root, unit.path);
+			all = drafts.map(draft => basis && draft.kind === "memory" ? { draft, basis } : { draft });
 			cache.set(key, all);
 			if (reindex) {
-				const drafts = all.map(f => f.draft);
-				if (unit.source === "doc" && unit.project !== undefined) await this.#index.replacePath("doc", unit.path, drafts, unit.project);
-				else await this.#index.replacePath(unit.source, unit.path, drafts);
+				const sessionId = drafts[0]?.sessionId;
+				this.#index.syncFile({
+					source: unit.source, path: unit.path, project,
+					size: st?.size ?? 0, mtimeMs: st?.mtimeMs ?? 0, ...(sessionId ? { sessionId } : {}),
+				}, drafts, () => (st ? unchanged(file, st) : !statFile(file)) && (!sessionId || this.#allowed(sessionId)), drafts.length ? "replace" : "drop");
 			}
 		}
-		return all.find(f => f.draft.id === unit.id);
+		if (unit.sessionId && !this.#allowed(unit.sessionId)) return undefined;
+		return all.find(f => f.draft.id === unit.id && f.draft.sessionId === unit.sessionId);
 	}
 
-	/** Every unit of a library note or doc, read now. */
-	#readPath(unit: Unit): Fresh[] {
-		if (unit.source === "library") {
-			const note = this.#lib.read(unit.path);
-			if (!note) return [];
-			const basis = note.error ? undefined : MEMORY_BASES.find(b => b === note.fm?.basis);
-			return noteUnits(note, unit.path, this.#agentFolder).map(draft => (basis && draft.kind === "memory" ? { draft, basis } : { draft }));
-		}
-		const project = this.#projects.find(p => p.id === unit.project);
-		return project ? docUnits(project.id, project.root, unit.path).map(draft => ({ draft })) : [];
-	}
-
-	async #rereadSession(unit: Unit, cache: Map<string, Fresh[]>, reindex: boolean): Promise<Fresh | undefined> {
+	#rereadSession(unit: Unit, cache: Map<string, Fresh[]>, reindex: boolean): Fresh | undefined {
 		const ref = sessionRef(unit.id);
-		if (!ref) return undefined;
+		if (!ref || unit.sessionId !== ref.sessionId || !this.#allowed(ref.sessionId)) return undefined;
+		const key = `session\u0000${unit.path}`;
+		const cached = cache.get(key);
+		if (cached) return cached.find(f => f.draft.id === unit.id);
 		const st = statFile(unit.path);
 		if (!st) {
-			if (reindex) {
-				await this.#index.replacePath("session", unit.path, []);
-				this.#index.dropFile("session", unit.path, "");
-			}
+			if (reindex) this.#index.syncFile(
+				{ source: "session", path: unit.path, project: "", size: 0, mtimeMs: 0 },
+				[], () => !statFile(unit.path), "drop",
+			);
 			return undefined;
 		}
-		const rescanned = cache.get(`session\u0000${unit.path}`);
-		if (!rescanned && unit.offset !== undefined) {
-			const line = readLineAt(unit.path, unit.offset);
-			const entry = line === undefined ? undefined : parseSessionLine(line);
-			const ctx = { sessionId: ref.sessionId, file: unit.path, offset: unit.offset, ...(unit.project ? { project: unit.project } : {}) };
-			const draft = entry?.id === ref.entryId ? entryUnit(entry, ctx) : undefined;
-			if (draft) {
-				if (reindex && unitHash(draft.title, draft.text) !== unit.hash) await this.#index.upsert([draft]);
-				return { draft };
+		return withJournal(unit.path, (fd, header) => {
+			if (header.sessionId !== ref.sessionId) return undefined;
+			const project = this.#project(header.sessionId, header.cwd);
+			if (unit.offset !== undefined) {
+				const line = readLineAt(fd, unit.offset);
+				const entry = line === undefined ? undefined : parseSessionLine(line);
+				const ctx = { sessionId: ref.sessionId, file: unit.path, offset: unit.offset, ...(project ? { project } : {}) };
+				const draft = entry?.id === ref.entryId ? entryUnit(entry, ctx) : undefined;
+				if (draft && (!reindex || (project === unit.project && unitHash(draft.title, draft.text) === unit.hash))) {
+					return unchanged(unit.path, st) && this.#allowed(header.sessionId) ? { draft } : undefined;
+				}
 			}
-		}
-		let all = rescanned;
-		if (!all) {
-			// The journal was rewritten (omp prunes and rewrites sessions): offsets moved, so read it whole.
-			const read = sessionUnits(unit.path, { projectOf: this.#projectOf });
-			all = read.units.map(draft => ({ draft }));
-			cache.set(`session\u0000${unit.path}`, all);
-			if (reindex) {
-				await this.#index.replacePath("session", unit.path, read.units);
-				this.#rememberSession(unit.path, st, read);
-			}
-		}
-		return all.find(f => f.draft.id === unit.id);
+			// Pruning or compaction moved the entry; rescan this same authorized descriptor.
+			const read = journalUnits(unit.path, fd, header, project);
+			if (!unchanged(unit.path, st)) return undefined;
+			const all = read.units.map(draft => ({ draft }));
+			cache.set(key, all);
+			if (reindex) this.#rememberSession(unit.path, fd, st, read, project);
+			return this.#allowed(header.sessionId) ? all.find(f => f.draft.id === unit.id) : undefined;
+		});
 	}
 
 	// ---- search -------------------------------------------------------------------------------
@@ -433,7 +447,8 @@ export class ContextService {
 	 */
 	async search(q: SearchQuery, budgetBytes?: number): Promise<BundleItem[]> {
 		const query: SearchQuery = { ...q };
-		const project = q.project ?? this.#currentProject;
+		if (q.sessionId !== undefined && !this.#allowed(q.sessionId)) return [];
+		const project = q.project ?? (q.onlyProject === undefined && q.sessionId === undefined ? this.#currentProject : undefined);
 		if (project !== undefined) query.project = project;
 		const limit = Math.max(1, Math.floor(q.limit ?? DEFAULT_LIMIT));
 		const { words, idents } = queryTerms(q.text);
@@ -441,13 +456,14 @@ export class ContextService {
 		const hits = await this.#index.search(
 			{ ...query, limit: limit + SPARE_HITS },
 			{
+				...(this.#allowSession ? { allowSession: (id: string) => this.#allowed(id, !!q.auto) } : {}),
 				// Reranker documents, read now without re-indexing (the bundle loop below re-indexes what changed).
 				rerankDocs: async units => {
 					const read = new Map<string, Fresh[]>();
 					const docs: (string | undefined)[] = [];
 					for (const unit of units) {
-						const d = (await this.#reread(unit, read, false))?.draft;
-						docs.push(d && `${d.title}\n${excerpt(d.text, terms, PAIR_EXCERPT_CHARS)}`);
+						const d = this.#reread(unit, read, false)?.draft;
+						docs.push(d ? `${d.title}\n${excerpt(d.text, terms, PAIR_EXCERPT_CHARS)}` : "");
 					}
 					return docs;
 				},
@@ -457,9 +473,12 @@ export class ContextService {
 		const items: BundleItem[] = [];
 		for (const hit of hits) {
 			if (items.length >= limit) break;
-			const fresh = await this.#reread(hit.unit, cache, true);
+			const fresh = this.#reread(hit.unit, cache, true);
 			if (!fresh) continue;
 			const d = fresh.draft;
+			if (q.auto && d.sessionId && !this.#allowed(d.sessionId, true)) continue;
+			if (query.sessionId !== undefined && d.sessionId !== query.sessionId) continue;
+			if (query.onlyProject !== undefined && (d.project ?? "") !== query.onlyProject) continue;
 			if (query.project !== undefined && d.project !== undefined && d.project !== query.project) continue;
 			if (d.kind === "memory" && !q.includeInactive && d.state !== "active") continue;
 			const item: BundleItem = {
@@ -490,7 +509,7 @@ export class ContextService {
 	async recall(ref: string, opts: { offset?: number; maxChars?: number } = {}): Promise<{ title: string; text: string; nextOffset?: number } | undefined> {
 		const unit = this.#index.unit(ref);
 		if (!unit) return undefined;
-		const fresh = await this.#reread(unit, new Map(), true);
+		const fresh = this.#reread(unit, new Map(), true);
 		if (!fresh) return undefined;
 		const text = fresh.draft.text;
 		const start = Math.min(Math.max(0, Math.floor(opts.offset ?? 0)), text.length);

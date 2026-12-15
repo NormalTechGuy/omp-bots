@@ -1,3 +1,5 @@
+import type { Menu, MenuAction } from "../sessions/types";
+
 export type Mode = "new" | "edit" | "duplicate" | "template" | "fromTemplate";
 export interface Field {
 	key: string;
@@ -17,6 +19,7 @@ export interface Draft {
 }
 export interface Message { role: "user" | "assistant"; text: string }
 export type Request =
+	| { op: "menu"; action: MenuAction }
 	| { op: "list" }
 	| { op: "models"; source?: string }
 	| { op: "draft"; mode: Mode; source?: string }
@@ -24,6 +27,7 @@ export type Request =
 	| { op: "archive" | "restore"; id: string; revision: string }
 	| { op: "ai"; messages: Message[] };
 export interface Result {
+	menu?: Menu;
 	models?: string[];
 	bots?: { id: string; name: string; archived: boolean }[];
 	templates?: { id: string; name: string }[];

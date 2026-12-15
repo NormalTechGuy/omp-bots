@@ -3,7 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ObserverSettings, SessionEntryLike } from "../../src/core/types";
 import { Observer } from "../../src/observer/runner";
-import { FakeCaller, agent, at, memoryStore, owner, tempLibrary } from "./observer-fakes";
+import { activeWorkPath, findSessionNote, logPath, threadsPath } from "../../src/observer/apply";
+import { FakeCaller, agent, at, memoryStore, owner, tempLibrary, toolResult } from "./observer-fakes";
 
 const SID = "9f8e7d6c-0000-4000-8000-000000000001";
 const NOW = new Date(at(12, 0));
@@ -116,6 +117,89 @@ describe("Observer.run", () => {
 		expect(state().spend[DAY]).toBe(0.003);
 		expect(second.costUsd).toBe(0);
 		expect(lib.list("PM/Sessions")).toHaveLength(1);
+	});
+
+	test("overlapping observations retain both sessions, local handoffs and a combined log, even with the same title and id prefix", async () => {
+		const sibling = `${SID.slice(0, -1)}2`;
+		const second = JSON.stringify({
+			...JSON.parse(answer),
+			threads: [{ title: "Design review", status: "blocked", detail: "Needs changes" }],
+			activeWork: [{ item: "Draft specification", status: "active" }],
+			observations: [{ priority: "medium", text: "Review started." }],
+		});
+		const { lib, observer, state, caller, memory } = setup({}, [
+			{ text: answer, costUsd: 0.003 }, { text: second, costUsd: 0.007 }, { text: "{}", costUsd: 0 },
+		]);
+		await Promise.all([
+			observer.run({ sessionId: SID, entries: conversation(1) }),
+			observer.run({ sessionId: sibling, entries: conversation(2) }),
+		]);
+		expect(state().sessions[SID].lastEntryId).toBe("a0");
+		expect(state().sessions[sibling].lastEntryId).toBe("a1");
+		expect(state().spend[DAY]).toBeCloseTo(0.01);
+		expect(memory.list()).toHaveLength(1);
+		expect(findSessionNote(lib, "PM", SID)).toBeDefined();
+		expect(findSessionNote(lib, "PM", sibling)).toBeDefined();
+		const log = lib.read(logPath("PM", "2026-12-11"))?.body;
+		expect(log).toContain("Owner set a weekly cadence.");
+		expect(log).toContain("Review started.");
+		expect(lib.read(activeWorkPath("PM"))?.body).toContain("#12 release notes");
+		expect(lib.read(activeWorkPath("PM"))?.body).toContain("Draft specification");
+		expect(lib.read(threadsPath("PM"))?.body).toContain("Design review");
+		expect(lib.read(threadsPath("PM"))?.body).toContain("Release notes");
+		expect(lib.read(activeWorkPath("PM", undefined, sibling))?.body).not.toContain("#12 release notes");
+		await observer.run({ sessionId: SID, entries: conversation(2) });
+		const prompt = caller.calls.at(-1)?.user;
+		expect(prompt).toContain("#12 release notes");
+		expect(prompt).not.toContain("Draft specification");
+		expect(prompt).not.toContain("Design review");
+	});
+
+	test("an overlapping retry cannot publish or log a completed span twice", async () => {
+		const { observer, state, lib } = setup({}, [1, 2].map(costUsd => ({ text: answer, costUsd })));
+		const [first, stale] = await Promise.all([
+			observer.run({ sessionId: SID, entries: conversation(2) }),
+			observer.run({ sessionId: SID, entries: conversation(1) }),
+		]);
+		expect(first.wrote).toContain(logPath("PM", "2026-12-11"));
+		expect(stale.wrote).toEqual([]);
+		expect(stale.awareness).toBeUndefined();
+		expect(state().sessions[SID].lastEntryId).toBe("a1");
+		expect(state().spend[DAY]).toBe(3);
+		expect(lib.read(logPath("PM", "2026-12-11"))?.body.match(/Owner set/g)).toHaveLength(1);
+	});
+
+	test("only speech-sourced extracts reach awareness, with decisions separated from proposals", async () => {
+		const entries: SessionEntryLike[] = [
+			agent("p", at(10, 1), [{ type: "text", text: "I propose weekly releases." }]),
+			owner("d", at(10, 2), "Monthly releases approved instead. The token is confidential."),
+			toolResult("t", at(10, 3), "Tool-only marker"),
+			{ type: "custom_message", customType: "omp-bots/recall", content: "Injected sibling marker", id: "r", timestamp: NOW.toISOString() },
+			{ type: "message", id: "c", timestamp: NOW.toISOString(), message: {
+				role: "custom", customType: "omp-bots/awareness", content: "Another injected marker", display: false, timestamp: at(10, 4),
+			} },
+		];
+		const text = JSON.stringify({
+			sessionSummary: "Internal notes with Tool-only marker",
+			decisions: [{ text: "Monthly releases", entryId: "d", quote: "Monthly releases approved instead." }],
+			awareness: [
+				{ kind: "Confirmed", entryId: "p", text: "weekly releases" },
+				{ kind: "Work", entryId: "d", text: "token is confidential" },
+				{ kind: "Blocked", entryId: "t", text: "Tool-only marker" },
+				{ kind: "Blocked", entryId: "d", text: "Tool-only marker" },
+				{ kind: "Work", entryId: "r", text: "Injected sibling marker" },
+				{ kind: "Proposed", entryId: "p", text: "Weekly releases" },
+				{ kind: "Confirmed", entryId: "d", text: "Monthly releases" },
+			],
+		});
+		const { observer, caller, lib } = setup({}, [{ text, costUsd: 0 }]);
+		const run = await observer.run({ sessionId: SID, entries });
+		const summary = "Proposed: Weekly releases; Confirmed: Monthly releases";
+		expect(run.awareness).toEqual({ summary, through: "c" });
+		expect(lib.read(findSessionNote(lib, "PM", SID)!)?.body).toContain(summary);
+		expect(caller.calls[0]?.user).not.toContain("Injected sibling marker");
+		expect(caller.calls[0]?.user).not.toContain("Another injected marker");
+		expect((await observer.run({ sessionId: SID, entries })).awareness).toBeUndefined();
 	});
 
 	test("has no spending cap: runs whatever was spent today", async () => {

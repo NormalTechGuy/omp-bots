@@ -2,9 +2,9 @@
 # omp-bots: start, find and manage persistent named omp agents (the project
 # manager by default). A thin launcher over native omp features: a named
 # profile, a deterministic --session-id, --restore/--resume, and the session
-# lease. One running process per (agent, project), enforced with flock.
+# lease. Concurrent chats are reserved by session ID in the host registry.
 #
-#   omp-bots [run] [--agent A] [--project P] [--new] [--restore FILE | --resume FILE] [-- OMP_ARGS...]
+#   omp-bots [run] [--agent A] [--project P] [--new | --session ID] [--restore FILE | --resume FILE] [-- OMP_ARGS...]
 #   omp-bots bots [new | edit ID | duplicate ID | template ID | fromTemplate ID]
 #   omp-bots status   [--agent A] [--project P] [--json]
 #   omp-bots sessions [--agent A] [--project P] [--json]
@@ -46,15 +46,16 @@ jq -e '.agents | type == "object"' "$CONFIG" >/dev/null 2>&1 || die "$CONFIG is 
 cmd=run
 case "${1:-}" in run|status|sessions|projects|use|render|doctor|tern-plugin) cmd=$1; shift ;; esac
 
-agent="" project="" json=0 new=0 restore="" resume="" out=""
+agent="" project="" json=0 new=0 restore="" resume="" out="" sid=""
 extra=()
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--agent|--project|--restore|--resume) [ $# -ge 2 ] || die "$1 needs a value" 2 ;;
+	--agent|--project|--restore|--resume|--session) [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value" 2 ;;
 	esac
 	case "$1" in
 	--agent) agent=$2; shift 2 ;;
 	--project) project=$2; shift 2 ;;
+	--session) sid=$2; shift 2 ;;
 	--json) json=1; shift ;;
 	--new) new=1; shift ;;
 	--restore) restore=$2; shift 2 ;;
@@ -69,6 +70,8 @@ while [ $# -gt 0 ]; do
 	esac
 done
 [ -z "$restore" ] || [ -z "$resume" ] || die "--restore and --resume exclude each other" 2
+[ -z "$sid" ] || [ "$new" = 0 ] || die "--session and --new exclude each other" 2
+if [ -n "$sid" ] && [ "$cmd" != run ] && [ "$cmd" != status ]; then die "--session requires run or status" 2; fi
 
 # A copy of the Tern plugin for windows that cannot read this config (Tern on
 # the phone, another machine attached to this host), with the agents it offers
@@ -101,12 +104,17 @@ agent=${agent:-$(jq -r '.defaultAgent as $d | .agents | with_entries(select(.val
 if [ "$cmd" = run ] && [ "$(cfg '.agents[$a].archived')" = true ]; then die "agent '$agent' is archived; restore it in omp-bots bots"; fi
 sdir="$STATE_ROOT/$agent"
 mkdir -p "$sdir"
+session_helper="$(dirname "$(dirname "$(realpath "$0")")")/scripts/session.ts"
+if command -v bun >/dev/null; then runtime=(bun); else runtime=(env BUN_BE_BUN=1 "$OMP_BIN"); fi
+registry() { "${runtime[@]}" "$session_helper" "$1" "$agent" "$project" "$sid" "$restore$resume" "$new" "$$" "$name"; }
+name=$(cfg '.agents[$a].name // $a')
+if [ -n "$sid$restore$resume" ]; then project=$(registry project); fi
 # Project: --project, else the one chosen with `omp-bots use` (Tern's project switcher), else the default.
-if [ -z "$project" ] && [ -s "$sdir/current-project" ]; then
+if [ -z "$project$sid$restore$resume" ] && [ -s "$sdir/current-project" ]; then
 	last=$(head -n1 "$sdir/current-project")
 	if jq -e --arg a "$agent" --arg p "$last" '.agents[$a].projects[$p]' "$CONFIG" >/dev/null; then project=$last; fi
 fi
-project=${project:-$(cfg '.agents[$a].defaultProject // (.agents[$a].projects // {} | keys[0]) // empty')}
+if [ -z "$sid$restore$resume" ]; then project=${project:-$(cfg '.agents[$a].defaultProject // (.agents[$a].projects // {} | keys[0]) // empty')}; fi
 if [ -n "$project" ]; then
 	[ "$(jq -r --arg a "$agent" --arg p "$project" '.agents[$a].projects[$p] != null' "$CONFIG")" = true ] ||
 		die "project '$project' is not configured for agent '$agent' (configured: $(cfg '.agents[$a].projects // {} | keys | join(", ")'))"
@@ -114,7 +122,6 @@ if [ -n "$project" ]; then
 elif [ "$cmd" = use ]; then die "use needs a configured project"; fi
 
 profile=$(cfg '.agents[$a].profile // $a')
-name=$(cfg '.agents[$a].name // $a')
 template=$(cfg '.agents[$a].template // $a')
 model=$(cfg '.agents[$a].model // empty')
 thinking=$(cfg '.agents[$a].thinking // empty')
@@ -129,27 +136,11 @@ agent_dir="$HOME/.omp/profiles/$profile/agent"
 soul_file="$library_dir/SOUL.md"
 soul_template="$SHARE/agents/$template/SOUL.md"
 pointer="$sdir/${project:-_general}.json"
-lockfile="$sdir/${project:-_general}.lock"
-
-# Pointer file: {sessionId, sessionFile, startedAt, history:[{sessionId, startedAt, endedAt}]}.
-# The omp-bots extension keeps sessionId/sessionFile current when the session
-# changes inside omp (/new, /resume, fork).
-read_pointer() { if [ -f "$pointer" ]; then jq -r ".$1 // empty" "$pointer"; fi; }
-write_pointer() { # $1 = jq program, rest = --arg pairs
-	local prog=$1; shift
-	local cur='{}'; [ -f "$pointer" ] && cur=$(cat "$pointer")
-	printf '%s' "$cur" | jq "$@" "$prog" > "$pointer.tmp" && mv "$pointer.tmp" "$pointer"
-}
 
 lease_held() { # sessionId -> 0 when a live omp process owns its lease
 	local id=$1
 	[ -n "$id" ] || return 1
 	"$OMP_BIN" session lease --json -- "$id" 2>/dev/null | jq -e --arg id "$id" '.held | index($id) != null' >/dev/null 2>&1
-}
-
-running() { # 0 when a launcher-started process holds the lock
-	[ -f "$lockfile" ] || return 1
-	! flock -n -x "$lockfile" true 2>/dev/null
 }
 
 # Identity: agents/<template>/APPEND_SYSTEM.md.tpl with the agent's SOUL
@@ -204,13 +195,11 @@ render_identity() {
 }
 
 status_json() {
-	local sid held=false run=false
-	sid=$(read_pointer sessionId)
-	if running; then run=true; fi
-	if lease_held "$sid"; then held=true; fi
-	jq -n --arg agent "$agent" --arg name "$name" --arg project "$project" --arg path "$pdir" \
-		--arg sid "$sid" --arg sfile "$(read_pointer sessionFile)" --argjson running "$run" --argjson leased "$held" \
-		'{agent:$agent, name:$name, project:$project, path:$path, sessionId:(if $sid == "" then null else $sid end), sessionFile:(if $sfile == "" then null else $sfile end), running:$running, sessionLeased:$leased}'
+	local state held=false
+	state=$(registry status)
+	if lease_held "$(jq -r '.sessionId // empty' <<<"$state")"; then held=true; fi
+	jq --arg agent "$agent" --arg name "$name" --arg project "$project" --arg path "$pdir" --argjson leased "$held" \
+		'. + {agent:$agent, name:$name, project:$project, path:$path, sessionLeased:$leased}' <<<"$state"
 }
 
 case "$cmd" in
@@ -222,12 +211,11 @@ projects)
 	else jq -r --arg a "$agent" --arg cur "$project" '.agents[$a].projects // {} | to_entries[] | "\(if .key==$cur then "*" else " " end) \(.key)\t\(.value.path)"' "$CONFIG"; fi
 	exit 0 ;;
 sessions)
-	if [ ! -f "$pointer" ]; then [ $json = 1 ] && echo '[]'; exit 0; fi
-	if [ $json = 1 ]; then jq '[.history[]?] + (if .sessionId then [{sessionId, startedAt, current:true}] else [] end)' "$pointer"
-	else jq -r '(.history[]? | "  \(.sessionId)  \(.startedAt // "")"), (select(.sessionId) | "* \(.sessionId)  (current)")' "$pointer"; fi
+	if [ $json = 1 ]; then registry list
+	else registry list | jq -r '.[] | "\(if .current then "*" else " " end) \(.sessionId)  \(.activityAt)  \(.title)\(if .archived then " (archived)" elif .running then " (running)" else "" end)"'; fi
 	exit 0 ;;
 use)
-	printf '%s\n' "$project" > "$sdir/current-project.tmp" && mv "$sdir/current-project.tmp" "$sdir/current-project"
+	printf '%s\n' "$project" > "$sdir/current-project.$$.tmp" && mv "$sdir/current-project.$$.tmp" "$sdir/current-project"
 	echo "$name now opens project $project ($pdir)"; exit 0 ;;
 render)
 	[ -f "$SHARE/agents/$template/APPEND_SYSTEM.md.tpl" ] || die "no identity template at $SHARE/agents/$template/APPEND_SYSTEM.md.tpl"
@@ -293,27 +281,19 @@ doctor)
 esac
 
 # --- run ---------------------------------------------------------------------
-need uuidgen
 [ -d "$pdir" ] || die "project directory $pdir does not exist"
-
-# Phase 1: hold the lock while preparing, so two launches cannot both proceed.
-exec 9>>"$lockfile"
-if ! flock -n -x 9; then
-	printf '\n  %s is already running for project %s.\n  Open its existing pane instead (Tern: "Open %s").\n\n' "$name" "$project" "$name" >&2
-	exit 3
-fi
-
-sid=$(read_pointer sessionId)
-now=$(date -u +%FT%TZ)
-if [ -n "$restore$resume" ]; then
-	: # Tern (or the user) names the session file; the extension updates the pointer once it opens.
-elif [ $new = 1 ] || [ -z "$sid" ]; then
-	newid=$(uuidgen | tr 'A-Z' 'a-z')
-	write_pointer '(if .sessionId then .history = ((.history // []) + [{sessionId:.sessionId, startedAt:.startedAt, endedAt:$now}]) else . end) | .sessionId=$id | .sessionFile=null | .startedAt=$now' --arg id "$newid" --arg now "$now"
-	sid=$newid
-fi
-if [ -z "$restore$resume" ] && lease_held "$sid"; then
-	die "session $sid is open in another omp process; close it there first" 3
+ephemeral=0
+for arg in "${extra[@]}"; do
+	[ "$arg" != -- ] || break
+	if [ "$arg" = --no-session ]; then ephemeral=1; fi
+done
+if [ "$ephemeral" = 1 ]; then
+	[ -z "$sid$restore$resume" ] || die "--no-session cannot open a saved chat" 2
+else
+	sid=$(registry reserve)
+	if lease_held "$sid"; then
+		die "session $sid is open in another omp process; close it there first" 3
+	fi
 fi
 
 render_identity
@@ -323,6 +303,7 @@ while IFS=$'\t' read -r k v; do
 	[ -n "$k" ] && export "$k=$(expand "$v")"
 done < <(cfg '.agents[$a].env // {} | to_entries[] | "\(.key)\t\(.value)"')
 export OMP_BOTS_AGENT="$agent" OMP_BOTS_AGENT_NAME="$name" OMP_BOTS_PROJECT="$project" OMP_BOTS_POINTER="$pointer" OMP_BOTS_CONFIG="$CONFIG"
+export OMP_BOTS_SESSION="$sid" OMP_BOTS_EPHEMERAL="$ephemeral"
 
 args=(--profile "$profile" --cwd "$pdir")
 preset=$(cfg '.agents[$a].preset // empty')
@@ -341,9 +322,7 @@ fi
 [ -n "$thinking" ] && args+=(--thinking "$thinking")
 if [ -n "$restore" ]; then args+=(--restore "$restore")
 elif [ -n "$resume" ]; then args+=(--resume "$resume")
-else args+=(--session-id "$sid"); fi
+elif [ -n "$sid" ]; then args+=(--session-id "$sid"); fi
 
-# Phase 2: flock(1) holds the lock for omp's whole life without handing the
-# lock fd to omp or anything omp spawns (-o). Released only when omp exits.
-exec 9>&-
-exec flock -n -o -E 3 "$lockfile" "$OMP_BIN" "${args[@]}" "${extra[@]}"
+# Keep the PID that owns the reservation until omp exits or switches away.
+exec "$OMP_BIN" "${args[@]}" "${extra[@]}"

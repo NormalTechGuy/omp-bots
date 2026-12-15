@@ -16,7 +16,7 @@ import { ContextService, formatBundle } from "../brain/service";
 import { buildFold } from "../context/fold";
 import { findByPointer } from "../context/recall";
 import { decideCut, latestCut, messageChars, projectView } from "../context/view";
-import { defaultModelDir, loadConfig, resolveIdentity, stateRoot } from "../core/config";
+import { defaultModelDir, loadConfig, resolveIdentity } from "../core/config";
 import { CUT_ENTRY_TYPE, type CutRecord, type Identity, type ImageBlock, type ModelCaller, type Msg, type RerankSettings, type SessionEntryLike } from "../core/types";
 import { OmpWorkerEmbedder } from "../embed/omp-worker";
 import { commitLibrary } from "../library/git";
@@ -27,7 +27,11 @@ import { registerBots } from "../manager/terminal";
 import { allowedTools } from "../manager/policy";
 import { foldDigest, handoffText } from "./handoff";
 import { buildRulesBlock } from "./rules";
-import { writePointer } from "./pointer";
+import { directory, resolveContextRef, scopedIdentity, withDirectory } from "../sessions/awareness";
+import { colleagues, type Colleague } from "../sessions/colleagues";
+import { AlreadyOpen, assertAvailable, attachChat, idFromFile, releaseChat, scopeFor, session, updateChat } from "../sessions/registry";
+import { publish } from "../sessions/spaces";
+import type { Chat } from "../sessions/types";
 import {
 	type RecallParams,
 	type RememberParams,
@@ -60,6 +64,10 @@ function firstWord(command: string): string {
 
 /** Everything the extension holds for one main session. */
 interface Runtime {
+	chat: Chat;
+	advertised: Map<number, Colleague>;
+	ephemeral: boolean;
+	prompt?: string;
 	id: Identity;
 	lib: Library;
 	memory: MemoryStore;
@@ -194,6 +202,17 @@ export default function ompBots(pi: ExtensionAPI) {
 		if (policy?.preset === "assisted" && (!ctx.hasUI || !(await ctx.ui.confirm(`Allow ${event.toolName}?`, JSON.stringify(event.input, null, 2))))) {
 			return { block: true, reason: "This bot requires approval for each tool call." };
 		}
+		// The native address follows a process, not a conversation. Recheck
+		// addresses we supplied after any approval delay, just before dispatch.
+		if (ctx.agent.kind === "main" && rt && event.toolName === "write") {
+			const input: unknown = event.input;
+			const target = input && typeof input === "object" && "path" in input && input.path;
+			const pid = typeof target === "string" && /^agent:\/\/(\d+)\/?(?:\?.*)?$/.exec(target)?.[1];
+			const old = pid && rt.advertised.get(Number(pid));
+			if (old && !colleagues(rt.chat).some(c => c.pid === old.pid && c.id === old.id && c.agent === old.agent)) {
+				return { block: true, reason: "Colleague session changed or is no longer listed. Refresh with brain_search sources [directory] before sending." };
+			}
+		}
 		if (ctx.agent.kind !== "sub") return;
 		let name = event.toolName;
 		const input: unknown = event.input;
@@ -218,23 +237,38 @@ export default function ompBots(pi: ExtensionAPI) {
 		return m?.[1];
 	}
 
-	function setup(ctx: ExtensionContext): Runtime | undefined {
+	function retire(r: Runtime, ctx: ExtensionContext) {
+		if (r.idleTimer) ctx.clearTimer(r.idleTimer as never);
+		if (r.id.observer.autoCommit) commitLibrary(r.lib.root, `${r.id.folder}: library edits`);
+		void Promise.allSettled([r.observing, r.reconciled]).then(() => r.index.close());
+	}
+
+	function setup(ctx: ExtensionContext, inherit = false): Runtime | undefined {
 		if (ctx.agent.kind !== "main") return undefined;
 		liveCtx = ctx;
 		const sid = sessionIdOf(ctx);
 		if (rt && rt.sessionId === sid) return rt;
-		if (rt) {
-			// Same process, another conversation (/new, /resume): keep the stores, reset per-session state.
-			rt.sessionId = sid;
-			rt.rules = buildRulesBlock(rt.id, rt.lib);
-			return rt;
+		const previous = rt;
+		if (previous) {
+			retire(previous, ctx);
+			rt = undefined;
 		}
 		if (failed) return undefined;
 		try {
 			const config = loadConfig();
 			if (!config) return undefined;
-			const id = resolveIdentity({ config, cwd: ctx.cwd, profile: profileOf(ctx) });
-			if (!id) return undefined;
+			const base = resolveIdentity({ config, cwd: ctx.cwd, profile: profileOf(ctx) });
+			if (!base) return undefined;
+			const file = ctx.sessionManager.getSessionFile?.();
+			const ephemeral = process.env.OMP_BOTS_EPHEMERAL === "1" || (!file && !process.env.OMP_BOTS_SESSION);
+			const chat: Chat = ephemeral
+				? { agent: base.agentId, project: base.projectId ?? "", id: sid, title: "", activityAt: "", scope: "", archived: false }
+				: attachChat(base.agentId, base.projectId ?? "", sid, file, inherit ? previous?.chat.scope : undefined, ctx.mode === "tui" || ctx.mode === "rpc");
+			const identity = chat.project === (base.projectId ?? "") ? base : resolveIdentity({
+				config, cwd: ctx.cwd, env: { ...process.env, OMP_BOTS_AGENT: base.agentId, OMP_BOTS_PROJECT: chat.project },
+			})!;
+			const id = scopedIdentity(identity, chat);
+			if (ephemeral) id.observer.enabled = false;
 			for (const [k, v] of Object.entries(id.agent.env ?? {})) {
 				if (process.env[k] === undefined) process.env[k] = v.startsWith("~/") ? path.join(process.env.HOME ?? "", v.slice(2)) : v;
 			}
@@ -264,6 +298,14 @@ export default function ompBots(pi: ExtensionAPI) {
 				lib,
 				agentFolder: id.folder,
 				sessionsDirs: [path.join(id.profileDir, "sessions")],
+				allowSession: (other, automatic) => {
+					if (other === sid) return true;
+					if (chat.scope === "private") return false;
+					if (!automatic) return scopeFor(id.agentId, other)?.scope === chat.scope;
+					const peer = session(id.agentId, other);
+					return peer?.scope === chat.scope && !peer.archived;
+				},
+				sessionProject: other => scopeFor(id.agentId, other)?.project,
 				projects,
 				currentProject: id.projectId,
 			});
@@ -275,12 +317,13 @@ export default function ompBots(pi: ExtensionAPI) {
 				settings: id.observer,
 				agentFolder: id.folder,
 			});
-			rt = { id, lib, memory, index, service, observer, rules: "", sessionId: sid, lastActivityAt: Date.now() };
-			rt.rules = buildRulesBlock(id, lib);
+			const ownerLibrary = chat.scope ? new Library({ root: base.libraryRoot, stateDir: base.stateDir }) : lib;
+			rt = { id, chat, advertised: new Map(), ephemeral, lib, memory, index, service, observer, rules: buildRulesBlock(id, ownerLibrary), sessionId: sid, lastActivityAt: Date.now() };
 			rt.reconciled = service.reconcile().catch((err: unknown) => ctx.ui?.notify?.(`omp-bots: indexing failed: ${String(err)}`, "warning"));
 			return rt;
 		} catch (err) {
 			failed = String(err);
+			if (err instanceof AlreadyOpen) ctx.shutdown();
 			ctx.ui?.notify?.(`omp-bots is off for this session: ${failed}`, "warning");
 			return undefined;
 		}
@@ -314,20 +357,7 @@ export default function ompBots(pi: ExtensionAPI) {
 		};
 	}
 
-	function syncPointer(ctx: ExtensionContext) {
-		if (ctx.agent.kind !== "main" || !rt) return;
-		const file =
-			process.env.OMP_BOTS_POINTER ??
-			(rt.id.projectId ? path.join(stateRoot(), rt.id.agentId, `${rt.id.projectId}.json`) : undefined);
-		if (!file) return;
-		try {
-			writePointer(file, ctx.sessionManager.getSessionId?.(), ctx.sessionManager.getSessionFile?.());
-		} catch (err) {
-			ctx.ui?.notify?.(`omp-bots: could not update the session pointer: ${String(err)}`, "warning");
-		}
-	}
-
-	async function onSession(ctx: ExtensionContext) {
+	async function onSession(ctx: ExtensionContext, inherit = false) {
 		// Resolve before memory initialization so a failed index cannot remove restrictions.
 		const launched = process.env.OMP_BOTS_AGENT;
 		if (launched) policy = { preset: "conversation" };
@@ -345,12 +375,11 @@ export default function ompBots(pi: ExtensionAPI) {
 			await pi.setActiveTools(active);
 			return;
 		}
-		const r = setup(ctx);
+		const r = setup(ctx, inherit);
 		if (!r) {
 			await pi.setActiveTools(pi.getActiveTools().filter(t => !BRAIN_TOOLS.includes(t)));
 			return;
 		}
-		syncPointer(ctx);
 		// Named as Tern shows the agent (and its label), so an agent and its trial successor differ.
 		// A conversation copied from another agent arrives with that agent's name; replace it.
 		const label = [r.id.agent.tern?.label ?? r.id.agent.name, r.id.projectId].filter(Boolean).join(" · ");
@@ -360,25 +389,43 @@ export default function ompBots(pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", async (_e, ctx) => onSession(ctx));
-	pi.on("session_switch", async (_e, ctx) => onSession(ctx));
-	pi.on("session_branch", async (_e, ctx) => syncPointer(ctx));
-	pi.on("session_shutdown", async () => {
-		if (!rt) return;
-		// Memories recorded in a short conversation would otherwise wait for the next idle commit.
-		if (rt.id.observer.autoCommit) commitLibrary(rt.lib.root, `${rt.id.folder}: library edits`);
+	pi.on("session_before_switch", (event, ctx) => {
+		if (!rt || ctx.agent.kind !== "main" || !event.targetSessionFile) return;
 		try {
-			rt.index.close();
-		} catch {
-			// closing twice is harmless
+			const target = idFromFile(event.targetSessionFile);
+			if (target && target !== rt.sessionId) assertAvailable(rt.id.agentId, target);
+		} catch (err) {
+			ctx.ui.notify(String(err), "warning");
+			return { cancel: true };
 		}
+	});
+	pi.on("session_switch", async (event, ctx) => onSession(ctx, event.reason !== "resume"));
+	pi.on("session_branch", async (_event, ctx) => onSession(ctx, true));
+	pi.on("session_shutdown", async (_e, ctx) => {
+		if (!rt || ctx.agent.kind !== "main") return;
+		retire(rt, ctx);
+		if (!rt.ephemeral) releaseChat(rt.id.agentId, rt.sessionId);
+		rt = undefined;
 	});
 
 	// ---- context engine: cache-aware view ----------------------------------------------
 	pi.on("context", async (event, ctx) => {
-		if (ctx.agent.kind !== "main" || !rt || !rt.id.context.enabled) return;
+		if (ctx.agent.kind !== "main" || !rt || rt.sessionId !== sessionIdOf(ctx)) return;
 		const r = rt;
 		const raw: unknown = event.messages;
 		const messages = raw as Msg[];
+		function project(view: Msg[]) {
+			let result = view;
+			if (r.prompt !== undefined) {
+				try {
+					const body = directory(r.chat, { query: r.prompt }, true, r.advertised);
+					result = withDirectory(view, body);
+					trace("directory", { bytes: Buffer.byteLength(body) });
+				} catch (err) { trace("directory:error", { error: String(err) }); }
+			}
+			return result === messages ? undefined : { messages: result as never };
+		}
+		if (!r.id.context.enabled) return project(messages);
 		const entries = branchOf(ctx);
 		trace("context:start", { messages: messages.length, entries: entries.length });
 		let cut = latestCut(entries);
@@ -396,30 +443,39 @@ export default function ompBots(pi: ExtensionAPI) {
 		}
 		trace("context:decided", { cut: next ?? null });
 		if (next) {
-			const handoff = await handoffText(r.id, r.lib);
+			const handoff = await handoffText(r.id, r.lib, r.sessionId);
 			if (handoff) next.handoff = handoff;
 			pi.appendEntry<CutRecord>(CUT_ENTRY_TYPE, next);
 			cut = next;
 		}
-		if (!cut) return;
+		if (!cut) return project(messages);
 		const view = projectView(messages, cut, r.id.context);
 		trace("context:view", { masked: view.masked, savedChars: view.savedChars, handoff: view.messages.length > messages.length });
-		if (view.masked === 0 && view.messages.length === messages.length) return;
-		return { messages: view.messages as never };
+		return project(view.masked === 0 && view.messages.length === messages.length ? messages : view.messages);
 	});
+
+	async function takeNotes(r: Runtime, entries: SessionEntryLike[]) {
+		const observedAt = new Date().toISOString();
+		const report = await r.observer.run({ sessionId: r.sessionId, entries, project: r.id.projectId, repo: r.id.projectPath });
+		if (report.awareness) {
+			const { summary, through } = report.awareness;
+			updateChat(r.id.agentId, r.sessionId, { summary, observedAt });
+			if (r.chat.scope && r.chat.scope !== "private") publish(r.chat, "summary", summary, through);
+		}
+		if (rt === r && report.ran && report.wrote.length) r.reconciled = r.service.reconcile().catch(err => trace("index:error", { error: String(err) }));
+		return report;
+	}
 
 	/** Run the note-taker in the background unless a run is in progress or one failed recently. */
 	function observeNow(r: Runtime, ctx: ExtensionContext, why: string): void {
 		if (r.observing || (r.observerFailedAt !== undefined && Date.now() - r.observerFailedAt < OBSERVER_RETRY_MS)) return;
 		const entries = branchOf(ctx);
 		trace("observer:start", { why });
-		r.observing = r.observer
-			.run({ sessionId: r.sessionId, entries, project: r.id.projectId, repo: r.id.projectPath })
+		r.observing = takeNotes(r, entries)
 			.then(report => {
 				trace("observer:end", { ran: report.ran, reason: report.reason ?? null, wrote: report.wrote.length, costUsd: report.costUsd });
 				if (!report.ran && report.reason?.startsWith("model call failed")) r.observerFailedAt = Date.now();
 				else r.observerFailedAt = undefined;
-				if (report.ran && report.wrote.length) r.reconciled = r.service.reconcile();
 			})
 			.catch((err: unknown) => {
 				r.observerFailedAt = Date.now();
@@ -449,7 +505,7 @@ export default function ompBots(pi: ExtensionAPI) {
 			}
 		}
 		if (keptAt < 0 || observedAt < lastFolded) return;
-		const digest = await foldDigest(rt.id, rt.lib);
+		const digest = await foldDigest(rt.id, rt.lib, rt.sessionId);
 		if (!digest) return;
 		// A fold must shrink the conversation: when the library notes are about as large as
 		// what would be folded away (a short conversation), omp's own compaction does better.
@@ -477,6 +533,7 @@ export default function ompBots(pi: ExtensionAPI) {
 		if (!r) return;
 		r.lastActivityAt = Date.now();
 		trace("prompt:start", { chars: event.prompt.length });
+		r.prompt = event.prompt.slice(0, 2000);
 		const blocks: string[] = [];
 		try {
 			// A first index build over a large history can take a while: wait a little, then
@@ -504,7 +561,8 @@ export default function ompBots(pi: ExtensionAPI) {
 			trace("prompt:searched", { items: items.length });
 			if (items.length) blocks.push(formatBundle(items, r.id.brain.recallBytes));
 		} catch (err) {
-			blocks.push(`(omp-bots: recall unavailable: ${String(err).slice(0, 200)})`);
+			trace("recall:error", { error: String(err) });
+			blocks.push("(omp-bots: recall unavailable)");
 		}
 		const inboxRel = `${r.id.folder}/Inbox.md`;
 		const inbox = r.lib.read(inboxRel);
@@ -526,14 +584,25 @@ export default function ompBots(pi: ExtensionAPI) {
 	pi.on("turn_end", async (_e, ctx) => {
 		if (ctx.agent.kind !== "main" || !rt) return;
 		liveCtx = ctx;
+		const r = rt;
+		if (r.ephemeral) return;
+		const file = ctx.sessionManager.getSessionFile?.();
+		try {
+			updateChat(r.id.agentId, r.sessionId, { activityAt: new Date().toISOString(), ...(file && file !== r.chat.file ? { file } : {}) });
+			if (file) r.chat.file = file;
+			if (r.chat.scope && r.chat.scope !== "private") {
+				const leaf = ctx.sessionManager.getLeafId?.();
+				if (leaf) publish(r.chat, "activity", session(r.id.agentId, r.sessionId)?.topic ?? "", leaf);
+			}
+		} catch (err) { trace("activity:error", { error: String(err) }); }
 		if (!rt.observing && rt.observer.due(rt.sessionId, branchOf(ctx), rt.lastActivityAt)) observeNow(rt, ctx, "enough new conversation");
 	});
 
 	pi.on("agent_end", async (_e, ctx) => {
 		if (ctx.agent.kind !== "main" || !rt) return;
 		liveCtx = ctx;
-		syncPointer(ctx);
 		const r = rt;
+		r.prompt = undefined;
 		r.lastActivityAt = Date.now();
 		if (r.idleTimer) ctx.clearTimer(r.idleTimer as never);
 		const delay = Math.max(1, r.id.observer.idleMinutes) * 60_000;
@@ -564,7 +633,6 @@ export default function ompBots(pi: ExtensionAPI) {
 		async execute(_id, input, _signal, _onUpdate, ctx) {
 			const params = input as SearchParams; // omp validated the arguments against searchParams
 			const r = requireRt(ctx);
-			await r.reconciled;
 			const map: Record<string, { source: "library" | "session" | "doc"; kinds?: string[] }> = {
 				memory: { source: "library", kinds: ["memory"] },
 				notes: { source: "library" },
@@ -573,19 +641,23 @@ export default function ompBots(pi: ExtensionAPI) {
 			};
 			const picked = (params.sources ?? []).map(s => map[s]).filter((x): x is NonNullable<typeof x> => !!x);
 			const onlyMemory = params.sources?.length === 1 && params.sources[0] === "memory";
-			const items = await r.service.search(
+			const local = params.space === undefined && (!params.sources?.length || picked.length > 0);
+			if (local) await r.service.reconcile();
+			const items = local ? await r.service.search(
 				{
 					text: params.query,
-					project: r.id.projectId,
+					sessionId: params.sessionId,
+					onlyProject: params.project,
 					sources: picked.length ? [...new Set(picked.map(p => p.source))] : undefined,
 					kinds: onlyMemory ? ["memory"] : undefined,
 					includeInactive: params.includeHistory ?? false,
 					limit: params.limit ?? 12,
 				},
 				12_000,
-			);
-			if (!items.length) return text("Nothing found in memory, notes, past conversations or docs for that query.");
-			return text(formatBundle(items, 12_000), { count: items.length });
+			) : [];
+			const extra = directory(r.chat, params, false, r.advertised);
+			if (!items.length && !extra) return text("Nothing found in memory, notes, past conversations or docs for that query.");
+			return text([extra, items.length ? formatBundle(items, 12_000) : ""].filter(Boolean).join("\n\n"));
 		},
 	});
 
@@ -600,6 +672,12 @@ export default function ompBots(pi: ExtensionAPI) {
 		async execute(_id, input, _signal, _onUpdate, ctx) {
 			const params = input as RecallParams; // omp validated the arguments against recallParams
 			const r = requireRt(ctx);
+			if (/^(chat|share):/.test(params.ref)) {
+				const body = resolveContextRef(r.chat, params.ref);
+				if (!body) return text("No accessible source for this reference.");
+				const start = params.offset ?? 0;
+				return text(body.slice(start, start + 12_000) + (body.length > start + 12_000 ? `\n[more: offset ${start + 12_000}]` : ""));
+			}
 			if (/^[taw]:[0-9a-z_-]+$/i.test(params.ref)) {
 				const hit = findByPointer(entriesOf(ctx), params.ref);
 				if (!hit) return text(`No earlier output with pointer ${params.ref} in this conversation.`);
@@ -698,7 +776,7 @@ export default function ompBots(pi: ExtensionAPI) {
 			const r = setup(ctx);
 			const sid = ctx.sessionManager.getSessionId?.() ?? "";
 			const label = r ? [r.id.agent.tern?.label ?? r.id.agent.name, r.id.projectId].filter(Boolean).join(" · ") : "Agent";
-			ctx.ui.notify(`${label}: conversation ${sid.slice(0, 8)} is open`, "info");
+			ctx.ui.notify(`${label}: conversation ${sid.slice(-8)} is open`, "info");
 		},
 	});
 
@@ -709,15 +787,15 @@ export default function ompBots(pi: ExtensionAPI) {
 			if (!r) return ctx.ui.notify(failed ? `omp-bots is off: ${failed}` : "Not a configured omp-bots agent.", "info");
 			if (args.trim() === "notes") {
 				const entries = branchOf(ctx);
-				const report = await r.observer.run({ sessionId: r.sessionId, entries, project: r.id.projectId });
-				r.reconciled = r.service.reconcile();
+				await r.observing;
+				const report = await takeNotes(r, entries);
 				return ctx.ui.notify(`note-taker: ${report.ran ? `wrote ${report.wrote.length} file(s), ${report.candidates} candidate(s), $${report.costUsd.toFixed(4)}` : `skipped (${report.reason})`}`, "info");
 			}
 			const entries = branchOf(ctx);
 			const cut = latestCut(entries);
 			const pending = r.observer.pending(r.sessionId, entries);
 			const lines = [
-				`agent ${r.id.agentId} (${r.id.agent.name}) · project ${r.id.projectId ?? "none"} · session ${r.sessionId.slice(0, 8)}`,
+				`agent ${r.id.agentId} (${r.id.agent.name}) · project ${r.id.projectId ?? "none"} · session ${r.sessionId.slice(-8)}`,
 				`library ${r.id.agentDir}`,
 				`context engine ${r.id.context.enabled ? "on" : "off"} · latest cut ${cut ? `${new Date(cut.throughTs).toISOString()} (${cut.reason})` : "none"}`,
 				`memories active ${r.memory.list({ states: ["active"], project: r.id.projectId }).length} · candidates ${r.memory.list({ states: ["candidate"] }).length}`,

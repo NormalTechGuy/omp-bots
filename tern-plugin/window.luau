@@ -1,14 +1,9 @@
 -- omp-bots: one button, palette command and shortcut per persistent named
 -- agent (the project manager by default).
 --
--- Clicking it never starts a second copy and never interrupts a running turn:
---   1. the agent's pane exists          -> show its session and focus it
---   2. it is parked in the deck         -> deal it back and focus it
---   3. it is closed / never launched    -> open an agent block running
---      `omp-bots run --agent <id> --project <p>`; the launcher reopens the
---      saved conversation (or starts the first one) under a fixed session id
---      and refuses to run twice (flock + omp's session lease).
--- After a Tern restart, Tern itself reruns that command with `--restore`.
+-- Resolve the selected session on the host. A live owner carries a token
+-- identifying its Tern pane even after /new, /resume or a fork. The launch
+-- command's original session ID alone no longer identifies that pane.
 --
 -- Agents and projects come from ~/.config/omp-bots/config.json when this window
 -- runs on the machine that hosts them. Elsewhere (the phone, a laptop attached
@@ -18,11 +13,11 @@
 
 local HOME = tern.getenv("HOME") or ""
 local CONFIG_PATH = tern.getenv("OMP_BOTS_CONFIG") or (tern.getenv("XDG_CONFIG_HOME") or (HOME .. "/.config")) .. "/omp-bots/config.json"
-local STATE_ROOT = (tern.getenv("XDG_STATE_HOME") or (HOME .. "/.local/state")) .. "/omp-bots"
+local STATE_ROOT = tern.getenv("OMP_BOTS_STATE_DIR") or ((tern.getenv("XDG_STATE_HOME") or (HOME .. "/.local/state")) .. "/omp-bots")
 local LAUNCHER_LOCAL = HOME .. "/.local/bin/omp-bots"
 -- Tern's login shell can start with a system-only PATH. Resolve on the
 -- selected host, never against the phone's or another client machine's HOME.
-local LAUNCHER_CMD = 'env PATH="$HOME/.local/bin:$PATH" omp-bots'
+local LAUNCHER_CMD = 'env PATH="$HOME/.local/bin:$PATH" OMP_BOTS_PANE='
 local LAUNCH_GRACE_S = 20
 
 -- `name` is what Tern shows for the agent (button, palette, toasts): its
@@ -131,46 +126,22 @@ local function current_project(cx, a: AgentCfg): string?
 	return a.defaultProject or a.projects[1]
 end
 
-local function launch_command(a: AgentCfg, project: string?, extra: string?): string
-	local c = LAUNCHER_CMD .. " run --agent " .. a.id
-	if project and project:match("^[%w][%w%._%-]*$") then
-		c ..= " --project " .. project
-	end
-	return c .. (extra or "")
-end
-
--- The agent block running this agent (and project, when known). Agent
--- blocks keep the command they were opened with, across Tern restarts too.
-local function find_pane(cx, a: AgentCfg, project: string?): any
-	local needle = "omp-bots run --agent " .. a.id .. " "
-	local best = nil
+local function find_pane(cx, a: AgentCfg, token: string?): any
+	if not token then return nil end
+	local needle = "OMP_BOTS_PANE=" .. token .. " omp-bots run --agent " .. a.id .. " "
 	for _, blk in cx.agents:list() do
-		local cmd = blk.command
-		if type(cmd) == "string" and blk.state ~= "exited" and string.find(cmd .. " ", needle, 1, true) then
-			local p = string.match(cmd, "%-%-project ([%w%._%-]+)")
-			if project == nil or p == nil or p == project then
-				if best == nil or p == project then
-					best = blk
-				end
-			end
+		if type(blk.command) == "string" and blk.state ~= "exited" and string.find(blk.command, needle, 1, true) then
+			return blk
 		end
 	end
-	return best
+	return nil
 end
 
 -- Shared across windows through the plugin's kv file, so two windows (or two
 -- quick clicks) do not both open a pane before the first one appears.
-local function launching_key(a: AgentCfg, project: string?): string
-	return "launching:" .. a.id .. ":" .. (project or "*")
-end
-
-local function is_launching(a: AgentCfg, project: string?): boolean
-	local t = tern.kv.get(launching_key(a, project))
+local function starting(key: string): boolean
+	local t = tern.kv.get(key)
 	return type(t) == "number" and os.time() - t < LAUNCH_GRACE_S
-end
-
-local function set_launching(a: AgentCfg, project: string?, on: boolean)
-	tern.kv.set(launching_key(a, project), if on then os.time() else nil)
 end
 
 local function reveal(cx, pane: number)
@@ -199,118 +170,95 @@ local function reveal(cx, pane: number)
 end
 
 -- Panes we opened recently, to report a launcher that exits at once.
-local recentLaunch: { [number]: { name: string, at: number } } = {}
-
-local function launch(cx, a: AgentCfg, project: string?, extra: string?)
-	set_launching(a, project, true)
-	local ok, paneOrErr = pcall(function()
-		-- Tern requires a first prompt. `/bot-ready` is the omp-bots extension's
-		-- local command: no model turn, it just notes which conversation opened.
-		return cx.agents:start({ prompt = "/bot-ready", cwd = "~", command = launch_command(a, project, extra), how = "tab" })
-	end)
-	if not ok then
-		set_launching(a, project, false)
-		cx:toast("error", "Could not open " .. a.name, tostring(paneOrErr))
-		return
-	end
-	recentLaunch[paneOrErr] = { name = a.name, at = os.time() }
-end
-
+local recentLaunch: { [number]: { name: string, at: number, key: string } } = {}
 local state: { [string]: { status: string, project: string? } } = {}
+local selected: { [string]: string } = {}
 
 local function rescan(cx)
 	for _, a in AGENTS do
 		local p = current_project(cx, a)
-		local blk = find_pane(cx, a, p)
+		local blk = find_pane(cx, a, selected[a.id])
 		local status = if blk then blk.state else "off"
+		-- After reload there is no in-memory selection. Show aggregate activity,
+		-- but never use this display fallback to choose which pane to focus.
+		if not blk then
+			local needle = "omp-bots run --agent " .. a.id .. " "
+			for _, other in cx.agents:list() do
+				if other.state ~= "exited" and type(other.command) == "string" and string.find(other.command .. " ", needle, 1, true) then
+					status = other.state
+					if status == "working" then break end
+				end
+			end
+		end
 		local prev = state[a.id]
 		if prev == nil or prev.status ~= status or prev.project ~= p then
 			state[a.id] = { status = status, project = p }
 			tern.chrome.refresh()
 		end
-		if blk then
-			set_launching(a, p, false)
-		end
 	end
 end
 
-local function open(cx, a: AgentCfg, project: string?)
-	local p = project or current_project(cx, a)
-	local blk = find_pane(cx, a, p)
-	if blk then
-		set_launching(a, p, false)
-		reveal(cx, blk.pane)
+local function open_session(cx, a: AgentCfg, sid: string, owner: string)
+	if not sid:match("^[%w][%w%._%-]*$") or not a.id:match("^[a-z][a-z0-9%-]*$") then
+		cx:toast("error", "Invalid session identifier")
 		return
 	end
-	if is_launching(a, p) then
+	local key = "launching:" .. a.id .. ":" .. sid
+	if owner ~= "start" then
+		tern.kv.set(key, nil)
+		local blk = find_pane(cx, a, owner)
+		if blk then
+			selected[a.id] = owner
+			reveal(cx, blk.pane)
+			rescan(cx)
+		else
+			cx:toast("info", a.name .. " is already open", "Session " .. sid .. " is running in another window or terminal.")
+		end
+		return
+	end
+	if starting(key) then
 		cx:toast("info", a.name .. " is starting", "Its pane opens in a moment.")
 		return
 	end
-	if not (is_local(cx) and can_run_processes() and tern.fs.exists(LAUNCHER_LOCAL)) then
-		launch(cx, a, p, nil)
+	tern.kv.set(key, os.time())
+	local token = tostring(os.time()) .. "-" .. tostring(math.random(100000000, 999999999))
+	local command = LAUNCHER_CMD .. token .. " omp-bots run --agent " .. a.id .. " --session " .. sid
+	local ok, pane = pcall(function()
+		return cx.agents:start({ prompt = "/bot-ready", cwd = "~", command = command, how = "tab" })
+	end)
+	if not ok or not pane then
+		tern.kv.set(key, nil)
+		cx:toast("error", "Could not open " .. a.name, tostring(pane))
 		return
 	end
-	-- On the host: make sure it is not already running outside Tern (a plain
-	-- terminal, another Tern on this machine) before opening a pane.
-	set_launching(a, p, true)
-	local argv = { LAUNCHER_LOCAL, "status", "--agent", a.id, "--json" }
-	if p then
-		table.insert(argv, "--project")
-		table.insert(argv, p)
-	end
-	tern.process.run(argv, { timeout_ms = 8000 }, function(res, cx2)
-		if cx2 == nil then
-			return
-		end
-		local again = find_pane(cx2, a, p)
-		if again then
-			set_launching(a, p, false)
-			reveal(cx2, again.pane)
-			return
-		end
-		if res.status ~= 0 then
-			set_launching(a, p, false)
-			cx2:toast("error", a.name .. " cannot start", (res.stderr ~= "" and res.stderr) or res.stdout)
-			return
-		end
-		local okJson, st = pcall(tern.json.decode, res.stdout)
-		if okJson and st and (st.running or st.sessionLeased) then
-			set_launching(a, p, false)
-			cx2:toast(
-				"error",
-				a.name .. " is already running outside this Tern window",
-				"Only one copy may run per project. Close the other one (session " .. tostring(st.sessionId) .. "), then click again."
-			)
-			return
-		end
-		launch(cx2, a, p, nil)
-	end)
+	selected[a.id] = token
+	recentLaunch[pane] = { name = a.name, at = os.time(), key = key }
+	rescan(cx)
 end
 
-local function new_conversation(cx, a: AgentCfg)
-	local p = current_project(cx, a)
-	local blk = find_pane(cx, a, p)
-	if blk == nil then
-		if is_launching(a, p) then
-			cx:toast("info", a.name .. " is starting", "Try again once it is open.")
+local function open(cx, a: AgentCfg, page: string?)
+	local action = page or "resume"
+	if not (is_local(cx) and can_run_processes() and tern.fs.exists(LAUNCHER_LOCAL)) then
+		if not cx:new_block("omp-bots.manager", { action, a.id }, "tab") then
+			cx:toast("error", "Cannot reach Bot Manager", "Install or reload omp-bots on the connected host.")
+		end
+		return
+	end
+	local key = "resolving:" .. a.id
+	if starting(key) then return end
+	tern.kv.set(key, os.time())
+	local req = { op = "menu", action = { page = action, agent = a.id } }
+	tern.process.run({ LAUNCHER_LOCAL, "manager-api" }, { stdin = tern.json.encode(req), timeout_ms = 15000 }, function(res, cx2)
+		tern.kv.set(key, nil)
+		if not cx2 then return end
+		local ok, result = pcall(tern.json.decode, res.stdout)
+		local target = ok and result and result.menu and result.menu.launch
+		if not target then
+			cx2:toast("error", "Cannot open " .. a.name, if ok and result and result.error then result.error else "Refresh Bot Manager and try again.")
 			return
 		end
-		launch(cx, a, p, " --new")
-		return
-	end
-	reveal(cx, blk.pane)
-	if blk.state ~= "idle" then
-		cx:toast("info", a.name .. " is busy", "Nothing was interrupted. Start the new conversation once it is idle.")
-		return
-	end
-	local ok, err = pcall(function()
-		cx.agents:ask(blk.pane, "/new")
+		open_session(cx2, a, target.id, if target.running then target.pane or "busy" else "start")
 	end)
-	if ok then
-		cx:toast("success", "New conversation with " .. a.name, "The previous one is kept: `omp-bots sessions` lists it and /resume reopens it.")
-	else
-		cx:toast("error", "Could not start a new conversation", tostring(err))
-	end
 end
 
 local function switch_project(cx, a: AgentCfg)
@@ -336,7 +284,7 @@ local function switch_project(cx, a: AgentCfg)
 				cx3:toast("error", "Could not switch project", res.stderr)
 				return
 			end
-			open(cx3, a, project)
+			open(cx3, a, nil)
 			rescan(cx3)
 		end)
 	end)
@@ -364,7 +312,7 @@ for _, a in AGENTS do
 		title = a.name .. ": new conversation",
 		icon = "plus",
 		run = function(cx)
-			new_conversation(cx, a)
+			open(cx, a, "newNow")
 		end,
 	})
 	tern.command({
@@ -439,7 +387,7 @@ tern.chrome.widget("bot-manager-panel", {
 -- The host block routes the tap to the window that sent it, including iOS.
 -- Never use a local project pointer or a packaged catalog for a remote host.
 tern.route.link(function(link, cx)
-	local id = string.match(link.url, "^omp%-bots://launch/([a-z][a-z0-9%-]*)$")
+	local id, sid, owner = string.match(link.url, "^omp%-bots://launch/([a-z][a-z0-9%-]*)/([%w][%w%._%-]*)/([%w%-]+)$")
 	if not id then return nil end
 	local a = { id = id, name = id, projects = {} }
 	if is_local(cx) then
@@ -447,7 +395,7 @@ tern.route.link(function(link, cx)
 			if item.id == id then a = item; break end
 		end
 	end
-	open(cx, a, nil)
+	open_session(cx, a, sid, owner)
 	return { handled = true }
 end)
 
@@ -460,7 +408,7 @@ tern.on("widget_action", function(ev, cx)
 	if ev.act == "open" then
 		open(cx, a, nil)
 	elseif ev.act == "new" then
-		new_conversation(cx, a)
+		open(cx, a, "newNow")
 	elseif ev.act == "switch" then
 		switch_project(cx, a)
 	end
@@ -490,6 +438,7 @@ tern.on("agent_finished", function(ev, cx)
 	local launched = recentLaunch[ev.pane]
 	if launched then
 		recentLaunch[ev.pane] = nil
+		tern.kv.set(launched.key, nil)
 		if ev.result == "exited" and os.time() - launched.at < LAUNCH_GRACE_S then
 			cx:toast("error", launched.name .. " stopped right after starting", "Its pane shows why (for example: already running elsewhere, broker down, project missing).")
 		end

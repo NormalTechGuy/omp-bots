@@ -12,7 +12,7 @@ import type { ActiveItem, Decision, ObserverOutput, Priority, Thread, ThreadStat
 import { clock } from "./serialize";
 
 /** The library operations the note-taker uses. */
-export type ObserverLibrary = Pick<Library, "root" | "read" | "write" | "append" | "ownerEdited" | "list">;
+export type ObserverLibrary = Pick<Library, "root" | "read" | "write" | "append" | "ownerEdited" | "list" | "batch">;
 
 /** The memory operations the note-taker uses. */
 export type ObserverMemory = Pick<MemoryStore, "list" | "remember">;
@@ -32,6 +32,8 @@ export interface ApplyContext {
 	spanTo?: number;
 	/** Entry ids present in the observed span. When given, memories citing other ids are dropped. */
 	spanIds?: readonly string[];
+	/** Validated, speech-sourced digest, never the raw model's proposed fields. */
+	awareness?: string;
 }
 
 const PRIORITY_MARK: Record<Priority, string> = { high: "🔴", medium: "🟡", low: "🟢" };
@@ -54,13 +56,18 @@ export function localDate(d: Date): string {
 }
 
 /** Library-relative path of the open threads note. */
-export function threadsPath(agentFolder: string, project?: string): string {
-	return project ? `${agentFolder}/Projects/${project}/Open threads.md` : `${agentFolder}/Open threads.md`;
+export function threadsPath(agentFolder: string, project?: string, sessionId?: string): string {
+	return workPath(agentFolder, project, "Open threads", sessionId);
 }
 
 /** Library-relative path of the active work note. */
-export function activeWorkPath(agentFolder: string, project?: string): string {
-	return project ? `${agentFolder}/Projects/${project}/Active work.md` : `${agentFolder}/Active work.md`;
+export function activeWorkPath(agentFolder: string, project?: string, sessionId?: string): string {
+	return workPath(agentFolder, project, "Active work", sessionId);
+}
+
+function workPath(folder: string, project: string | undefined, title: string, sessionId?: string): string {
+	const base = project ? `${folder}/Projects/${project}` : folder;
+	return sessionId === undefined ? `${base}/${title}.md` : `${base}/Session work/${title} (${encodeURIComponent(sessionId)}).md`;
 }
 
 /** Library-relative path of the daily log for `date` ("YYYY-MM-DD"). */
@@ -73,11 +80,15 @@ export function logPath(agentFolder: string, date: string, project?: string): st
  * exists. Notes named after the session's id prefix are checked first; a note
  * the owner renamed is still found.
  */
-export function findSessionNote(lib: ObserverLibrary, agentFolder: string, sessionId: string): string | undefined {
+export function findSessionNote(lib: Pick<ObserverLibrary, "list" | "read">, agentFolder: string, sessionId: string): string | undefined {
 	const suffix = ` (${sessionId.slice(0, 8)}).md`;
 	const notes = lib.list(`${agentFolder}/Sessions`, { ext: ".md" });
-	const ordered = [...notes.filter(rel => rel.endsWith(suffix)), ...notes.filter(rel => !rel.endsWith(suffix))];
-	return ordered.find(rel => lib.read(rel)?.fm?.session === sessionId);
+	for (const preferred of [true, false]) {
+		for (const rel of notes) {
+			if (rel.endsWith(suffix) === preferred && lib.read(rel)?.fm?.session === sessionId) return rel;
+		}
+	}
+	return undefined;
 }
 
 /** Text to put before a new section so it starts after one blank line. */
@@ -169,10 +180,13 @@ function writeSessionNote(result: ObserverOutput, ctx: ApplyContext, memories: M
 	const decisions = result.decisions.map(decisionLine);
 	const memoryLinks = memories.map(m => `- [[${noteTitle(m.path)}]]`);
 	const existing = findSessionNote(lib, ctx.agentFolder, ctx.sessionId);
-	const rel = existing ?? `${ctx.agentFolder}/Sessions/${localDate(ctx.sessionDate)} ${title} (${ctx.sessionId.slice(0, 8)}).md`;
+	const base = `${ctx.agentFolder}/Sessions/${localDate(ctx.sessionDate)} ${title}`;
+	let rel = existing ?? `${base} (${ctx.sessionId.slice(0, 8)}).md`;
+	if (!existing && lib.read(rel)) rel = `${base} (${encodeURIComponent(ctx.sessionId)}).md`;
 	const note = existing ? lib.read(existing) : undefined;
 	if (note && lib.ownerEdited(rel)) {
 		const update = [`## Update ${localDate(ctx.now)} ${clock(ctx.now.getTime())}`, "", summary || "(no summary)"];
+		if (ctx.awareness) update.push("", "### Awareness", "", ctx.awareness);
 		if (decisions.length) update.push("", "### Decisions", "", ...decisions);
 		if (memoryLinks.length) update.push("", "### Memories", "", ...memoryLinks);
 		lib.append(rel, `${separator(note.body)}${update.join("\n")}\n`);
@@ -187,7 +201,8 @@ function writeSessionNote(result: ObserverOutput, ctx: ApplyContext, memories: M
 		started: typeof note?.fm?.started === "string" ? note.fm.started : ctx.sessionDate.toISOString(),
 		updated: ctx.now.toISOString(),
 	};
-	lib.write(rel, fm, sessionBody(title, summary, merge(previous.Decisions, decisions), merge(previous.Memories, memoryLinks)));
+	const body = sessionBody(title, summary, merge(previous.Decisions, decisions), merge(previous.Memories, memoryLinks));
+	lib.write(rel, fm, ctx.awareness ? `${body}\n## Awareness\n\n${ctx.awareness}\n` : body);
 	return rel;
 }
 
@@ -225,23 +240,43 @@ function renderThread(t: Thread): string {
 	return `- **${t.title}**${t.detail ? `: ${t.detail}` : ""}${t.next ? ` Next: ${t.next}` : ""}`;
 }
 
+/** The model replaces only its own list. Rebuild the compatibility view under
+ * the same lock, so even two answers based on empty notes retain both lists. */
+function writeWork(ctx: ApplyContext, getPath: typeof threadsPath, kind: string, text: string): string[] {
+	const { agentFolder, project, lib, sessionId } = ctx;
+	const shared = getPath(agentFolder, project);
+	const rel = getPath(agentFolder, project, sessionId);
+	const fm = { kind, project, updated: ctx.now.toISOString() };
+	const body = redactSecrets(text);
+	lib.write(rel, { ...fm, session: sessionId }, body);
+	const dir = rel.slice(0, rel.lastIndexOf("/"));
+	const title = shared.slice(shared.lastIndexOf("/") + 1, -3);
+	const sections: string[] = [];
+	for (const file of lib.list(dir, { ext: ".md" })) {
+		if (!file.startsWith(`${dir}/${title} (`)) continue;
+		const note = lib.read(file);
+		if (note?.fm?.kind !== kind || typeof note.fm.session !== "string") continue;
+		sections.push(`## Session ${note.fm.session}\n\n${note.body.replace(/^# .*\n/, "").trim()}`);
+	}
+	const overview = sections.length > 1 ? `# ${title}\n\n${sections.join("\n\n")}\n` : body;
+	lib.write(shared, { ...fm, rollup: true }, overview);
+	return [rel, shared];
+}
+
 /**
  * Rewrite the open threads note from the answer's complete list, grouped by
  * status; done threads are left out (the log records them). An empty list
  * never wipes an existing note: closing a thread means returning it as done.
  */
-function writeThreads(result: ObserverOutput, ctx: ApplyContext): string | undefined {
-	if (result.threads.length === 0) return undefined;
-	const rel = threadsPath(ctx.agentFolder, ctx.project);
+function writeThreads(result: ObserverOutput, ctx: ApplyContext): string[] {
+	if (result.threads.length === 0) return [];
 	const lines = ["# Open threads"];
 	for (const [status, heading] of THREAD_GROUPS) {
 		const group = result.threads.filter(t => t.status === status);
 		if (group.length) lines.push("", `## ${heading}`, "", ...group.map(renderThread));
 	}
 	if (lines.length === 1) lines.push("", "Nothing open.");
-	const fm = { kind: "threads", project: ctx.project, updated: ctx.now.toISOString() };
-	ctx.lib.write(rel, fm, redactSecrets(`${lines.join("\n")}\n`));
-	return rel;
+	return writeWork(ctx, threadsPath, "threads", `${lines.join("\n")}\n`);
 }
 
 function renderActive(a: ActiveItem): string {
@@ -260,14 +295,11 @@ function renderActive(a: ActiveItem): string {
  * are left out. As with threads, an empty list never wipes the note: an item
  * ends by being returned as done.
  */
-function writeActiveWork(result: ObserverOutput, ctx: ApplyContext): string | undefined {
-	if (result.activeWork.length === 0) return undefined;
-	const rel = activeWorkPath(ctx.agentFolder, ctx.project);
+function writeActiveWork(result: ObserverOutput, ctx: ApplyContext): string[] {
+	if (result.activeWork.length === 0) return [];
 	const active = result.activeWork.filter(a => a.status === "active");
 	const body = active.length ? active.map(renderActive).join("\n") : "Nothing in flight.";
-	const fm = { kind: "active-work", project: ctx.project, updated: ctx.now.toISOString() };
-	ctx.lib.write(rel, fm, redactSecrets(`# Active work\n\n${body}\n`));
-	return rel;
+	return writeWork(ctx, activeWorkPath, "active-work", `# Active work\n\n${body}\n`);
 }
 
 /**
@@ -278,14 +310,13 @@ function writeActiveWork(result: ObserverOutput, ctx: ApplyContext): string | un
  * ones are recorded as observed candidates with the session entry as source.
  */
 export function applyObservation(result: ObserverOutput, ctx: ApplyContext): string[] {
-	const memories = writeMemories(result, ctx);
-	const sessionRel = writeSessionNote(result, ctx, memories);
-	const written = [...memories.map(m => m.path), sessionRel];
-	const log = writeLog(result, ctx, sessionRel);
-	if (log) written.push(log);
-	const threads = writeThreads(result, ctx);
-	if (threads) written.push(threads);
-	const active = writeActiveWork(result, ctx);
-	if (active) written.push(active);
-	return [...new Set(written)];
+	return ctx.lib.batch(() => {
+		const memories = writeMemories(result, ctx);
+		const sessionRel = writeSessionNote(result, ctx, memories);
+		const written = [...memories.map(m => m.path), sessionRel];
+		const log = writeLog(result, ctx, sessionRel);
+		if (log) written.push(log);
+		written.push(...writeThreads(result, ctx), ...writeActiveWork(result, ctx));
+		return written;
+	});
 }

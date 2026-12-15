@@ -1,11 +1,12 @@
 import { createInterface } from "node:readline/promises";
 import { manage } from "../src/manager/terminal";
+import type { Menu } from "../src/sessions/types";
 
 const rl = createInterface({ input: process.stdin, output: process.stdout });
 const cancel = new AbortController();
 rl.on("SIGINT", () => cancel.abort());
 const ask = (prompt: string) => rl.question(prompt, { signal: cancel.signal });
-let launch: string | undefined;
+let launch: Menu["launch"];
 try {
 	launch = await manage({
 		async pick(title, labels) {
@@ -40,5 +41,6 @@ try {
 if (launch) {
 	const env = { ...process.env };
 	delete env.BUN_BE_BUN;
-	process.exitCode = await Bun.spawn([`${import.meta.dir}/../bin/omp-bots`, "run", "--agent", launch], { env, stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited;
+	delete env.OMP_BOTS_PANE;
+	process.exitCode = await Bun.spawn([`${import.meta.dir}/../bin/omp-bots`, "run", "--agent", launch.agent, "--session", launch.id], { env, stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited;
 }

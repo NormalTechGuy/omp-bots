@@ -1,7 +1,7 @@
 # omp-bots
 
 Persistent named agents for [oh-my-pi](https://github.com/can1357/oh-my-pi) (`omp`). Each agent is
-an omp profile with its own identity, one fixed conversation per project that survives restarts,
+an omp profile with its own identity, concurrent conversations that survive restarts,
 and a Markdown library on disk that holds what it remembers. The first agent is a project manager
 (PM) that plans with you, delegates to omp workers and works in GitLab.
 
@@ -94,6 +94,66 @@ OMP's native tools available; custom allows only the listed tool names. Shell, e
 MCP and delegation can each provide broad access. These controls don't disable background
 indexing or note-taking. Configure those separately.
 
+## Sessions and shared spaces
+
+Open **Sessions** on a bot in Tern, `/bots sessions ID` in OMP or `omp-bots bots sessions ID`
+in a shell. Start another conversation even if the first is busy. Pick the project (if any),
+a scope and a title. Open a chat to resume it, rename it or archive it without stopping it.
+Archiving a chat hides it from the directory, not from its owner's history. Archiving a bot
+is a separate action. Parallel sessions can still edit the same working files.
+
+- **Unassigned** chats see the same bot's other unassigned conversations across projects.
+- **Private** keeps the session's title, notes and transcript out of other chats' context.
+- A **named space** limits the session to the same bot's chats in that space and permitted
+  publications from other members. Start a new session to change scope. Forks keep their
+  scope. The bot's baseline identity and owner preferences still apply.
+
+Other conversations appear as a short directory, not a transcript dump. It includes recent
+activity, source references and the note-taker's supported findings, marking missing or
+outdated notes. The bot can use `brain_search` with `sessionId`, `project`, or `space` and
+`brain_recall` for evidence. With the note-taker off, titles and activity still work.
+Archived conversations are not private; use **Private** from the start for sensitive work.
+
+Choose **Shared spaces** or `/bots spaces` to create a space. Add members and set **Read**
+and **Contribute** independently. Both start off. You can share public topics and activity
+(Awareness), add findings and summaries (Knowledge), or also share original messages you
+explicitly select (Deep recall). The lowest of reader, contributor and item levels applies.
+No space membership is inherited when copying a bot. Existing chats are not published.
+
+**Curated** uses the note-taker's structured extracts. **Automatic** posts public activity
+and owner-marked findings, not a transcript feed. **Approval** holds each item for review.
+Override the space default per bot. Inspect sources, approve, reject or retract from the
+space's publication list. Filters can miss sensitive prose; choose Approval for sensitive
+spaces. Revocation stops future retrieval, not what a recipient already saw.
+
+These controls govern managed context, not arbitrary shell or file access. The existing
+`_shared` folder is still an all-bot channel; disabling spaces doesn't unshare it. Private
+and space-specific notes are stored separately under the bot's state directory, not committed
+to the ordinary Markdown library. Finish older launcher processes before using scoped chats;
+their extensions cannot enforce the new boundaries.
+
+### Contacting running colleagues
+
+Choose **Colleagues** on a bot in Tern, `/bots colleagues ID` in OMP or
+`omp-bots bots colleagues ID` in a shell. By default, sessions in the same named space
+discover one another across projects, even with knowledge sharing off. Add a checkout
+(to include other bots working there, regardless of local project name) or an individual
+bot (all its projects). Exceptions apply only to the bot you're configuring, including
+its unassigned chats. Removing one exception doesn't remove other matches.
+
+The prompt lists a native `agent://PID` address per eligible session, with bot, project
+and session ID, not its title or notes. Use `brain_search` with `sources: ["directory"]`
+and an empty query to refresh or page through the list. Private and archived chats,
+archived bots, stopped processes and unmanaged instances aren't advertised.
+Discovery doesn't grant memory access or restrict OMP's own peer tools.
+
+OMP addresses a process, not a saved chat. Check the PID and session ID against
+`agent://peers?all&json` before using native `write`. The extension rechecks listed
+addresses at write time, but a switch during delivery can still change the recipient.
+Native messaging needs a connected OMP mesh and the appropriate tools enabled.
+A restarted process can appear in the directory before it joins the mesh.
+Check the receipt; there's no offline queue. Peer requests aren't owner approval.
+
 ## Configure
 
 `~/.config/omp-bots/config.json` is yours; the installer never overwrites it.
@@ -182,8 +242,8 @@ login`), and set the same `GLAB_CONFIG_DIR` under the agent's `env`. `omp-bots d
 - **New conversation**: palette **PM: new conversation**, or the button's card. Nothing is
   interrupted if the agent is busy. The previous conversation is kept: `omp-bots sessions` lists
   it and `/resume` reopens it.
-- **Switch project**: palette **PM: switch project…**. Each project has its own conversation;
-  memories marked for all projects apply everywhere.
+- **Switch project**: palette **PM: switch project…**. Each project remembers the most
+  recently selected non-archived conversation.
 - Hover the button for status (● working, ? waiting for you, ○ not running) and actions.
 - **On the phone** (or another machine attached to the host): run `omp-bots tern-plugin DIR` on the
   host. It writes a copy of the plugin to `DIR/omp-bots` with your agents' labels, shortcuts and
@@ -196,7 +256,8 @@ From any shell:
 | Command | What it does |
 | --- | --- |
 | `omp-bots [run] [--agent A] [--project P]` | Open the agent's conversation for the project in this terminal |
-| `omp-bots run --new` | Start a new conversation; the old one moves to the history |
+| `omp-bots run --new` | Start a separate unassigned conversation |
+| `omp-bots run --agent A --session ID` | Open a specific conversation by its stable ID |
 | `omp-bots run --restore FILE` / `--resume FILE` | Open a specific omp session file |
 | `omp-bots run -- ARGS…` | Pass further arguments to omp |
 | `omp-bots status [--json]` | Running or not, and the current session id |
@@ -207,7 +268,7 @@ From any shell:
 | `omp-bots doctor` | Check the installation |
 | `omp-bots tern-plugin DIR` | Write a copy of the Tern plugin for the phone or another machine to `DIR/omp-bots` |
 
-Only one copy runs per agent and project: a second `run` exits with status 3 and tells you so.
+Only one writer can open a given session. A second launch of that session exits with status 3.
 
 ## The library and Obsidian
 
@@ -239,7 +300,7 @@ GitLab.
 
 ```
 Tern button / palette / omp-bots CLI
-  └─ omp-bots run --agent A --project P        one conversation per (agent, project), one copy at a time
+  └─ omp-bots run --agent A --project P        selected conversation, one writer per session
        └─ omp --profile A --session-id …       identity, worker roles, playbooks from agents/<template>/
             └─ omp-bots extension
                  ├─ context engine            old tool output → pointers at monotonic cuts (prompt-cache friendly)
@@ -252,7 +313,7 @@ Tern button / palette / omp-bots CLI
 
 | Capability | Native in omp / Tern | Configured | New code here |
 | --- | --- | --- | --- |
-| Named profile, fixed session id, restore, session lease | omp | profile per agent | launcher: pointer and lock |
+| Named profile, fixed session id, restore, session lease | omp | profile per agent | session selection and ownership |
 | Identity and personality | `PERSONALITY.md`, `APPEND_SYSTEM.md` | `agents/<template>/`, the agent's `SOUL.md` | template render |
 | Credentials | omp auth broker | loopback unit, token symlink | |
 | Workers, isolation, async results | omp `task`, isolation, async jobs | worker roles, `pm-workers` skill | memory-write gate for workers |

@@ -47,7 +47,7 @@ describe("applyObservation", () => {
 		const wrote = applyObservation(output(), ctx);
 		const sessionRel = "PM/Sessions/2026-12-11 Release planning (1a2b3c4d).md";
 		const log = logPath("PM", "2026-12-11", "acme-api");
-		expect(wrote).toEqual([sessionRel, log, threadsPath("PM", "acme-api")]);
+		expect(wrote).toEqual([sessionRel, log, threadsPath("PM", "acme-api", SID), threadsPath("PM", "acme-api")]);
 
 		const logBody = lib.read(log)?.body ?? "";
 		expect(logBody).toContain("## 09:05–09:40");

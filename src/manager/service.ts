@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { configPath, expandHome, homeDir, parseConfig, stateRoot } from "../core/config";
 import type { AgentConfig, BotsConfig } from "../core/types";
+import { chatMenu } from "./chat-menu";
 import { apply, fields, portable } from "./fields";
 import type { Draft, Message, Mode, Request, Result } from "./protocol";
 
@@ -183,6 +184,9 @@ async function interview(messages: Message[]): Promise<Result> {
 
 export async function request(input: Request): Promise<Result> {
 	switch (input.op) {
+		case "menu": {
+			return { menu: await chatMenu(input.action) };
+		}
 		case "list": {
 			const { config, revision } = snapshot();
 			return { revision, bots: Object.entries(config.agents).map(([id, a]) => ({ id, name: a.name, archived: !!a.archived })),

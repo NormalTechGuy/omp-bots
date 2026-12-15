@@ -6,6 +6,7 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { withLibraryWrite } from "./write-lock";
 
 /** Lines the library's `.gitignore` must contain: derived state and Obsidian's per-device layout. */
 const REQUIRED_IGNORES = [".omp-bots/", ".obsidian/workspace*"];
@@ -46,6 +47,15 @@ export function commitLibrary(
 	message: string,
 	author: { name: string; email: string } = DEFAULT_AUTHOR,
 ): { committed: boolean; sha?: string; error?: string } {
+	if (!fs.existsSync(root)) return { committed: false, error: `library folder does not exist: ${root}` };
+	try {
+		return withLibraryWrite(root, () => commitLocked(root, message, author));
+	} catch (err) {
+		return { committed: false, error: (err as Error).message };
+	}
+}
+
+function commitLocked(root: string, message: string, author: { name: string; email: string }) {
 	const env: Record<string, string | undefined> = { ...process.env };
 	for (const k of GIT_LOCATION_ENV) delete env[k];
 	const git = (args: string[]): { ok: true; out: string } | { ok: false; error: string } => {
@@ -64,24 +74,19 @@ export function commitLibrary(
 		}
 		return { ok: true, out: r.stdout ?? "" };
 	};
-	try {
-		if (!fs.existsSync(root)) return { committed: false, error: `library folder does not exist: ${root}` };
-		if (!fs.existsSync(path.join(root, ".git"))) {
-			const init = git(["init", "-q", "-b", "main"]);
-			if (!init.ok) return { committed: false, error: init.error };
-		}
-		ensureGitignore(root);
-		const add = git(["add", "-A"]);
-		if (!add.ok) return { committed: false, error: add.error };
-		const status = git(["status", "--porcelain"]);
-		if (!status.ok) return { committed: false, error: status.error };
-		if (status.out.trim() === "") return { committed: false };
-		const commit = git(["commit", "-q", "-m", message]);
-		if (!commit.ok) return { committed: false, error: commit.error };
-		const head = git(["rev-parse", "HEAD"]);
-		if (!head.ok) return { committed: true, error: head.error };
-		return { committed: true, sha: head.out.trim() };
-	} catch (err) {
-		return { committed: false, error: (err as Error).message };
+	if (!fs.existsSync(path.join(root, ".git"))) {
+		const init = git(["init", "-q", "-b", "main"]);
+		if (!init.ok) return { committed: false, error: init.error };
 	}
+	ensureGitignore(root);
+	const add = git(["add", "-A"]);
+	if (!add.ok) return { committed: false, error: add.error };
+	const status = git(["status", "--porcelain"]);
+	if (!status.ok) return { committed: false, error: status.error };
+	if (status.out.trim() === "") return { committed: false };
+	const commit = git(["commit", "-q", "-m", message]);
+	if (!commit.ok) return { committed: false, error: commit.error };
+	const head = git(["rev-parse", "HEAD"]);
+	if (!head.ok) return { committed: true, error: head.error };
+	return { committed: true, sha: head.out.trim() };
 }

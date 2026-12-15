@@ -9,9 +9,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ModelCaller, ObserverSettings, SessionEntryLike } from "../core/types";
 import { commitLibrary } from "../library/git";
-import { activeWorkPath, type ObserverLibrary, type ObserverMemory, applyObservation, findSessionNote, localDate, threadsPath } from "./apply";
-import { OBSERVER_SYSTEM, buildUserMessage, parseObserverOutput } from "./prompt";
-import { serializeSpan, spanChars } from "./serialize";
+import { withLibraryWrite } from "../library/write-lock";
+import { activeWorkPath, type ObserverLibrary, type ObserverMemory, applyObservation, findSessionNote, localDate, redactSecrets, threadsPath } from "./apply";
+import { OBSERVER_SYSTEM, type ObserverOutput, buildUserMessage, parseObserverOutput } from "./prompt";
+import { contentText, serializeSpan, spanChars } from "./serialize";
 import { checkShas } from "./sha-check";
 
 /** Characters per token used for thresholds. */
@@ -37,6 +38,8 @@ export interface ObserverRun {
 	candidates: number;
 	/** Commit sha when the library was committed. */
 	committed?: string;
+	/** Safe subset of this session note, keyed to its committed observation cursor. */
+	awareness?: { summary: string; through: string };
 }
 
 export type CommitFn = (root: string, message: string) => { committed: boolean; sha?: string; error?: string };
@@ -160,8 +163,7 @@ export class Observer {
 		const { caller, lib, memory, settings, agentFolder, stateFile } = this.#opts;
 		const idle = (reason: string): ObserverRun => ({ ran: false, reason, costUsd: 0, wrote: [], candidates: 0 });
 		if (!settings.enabled) return idle("note-taker is disabled");
-		const state = loadState(stateFile);
-		const fromEntryId = state.sessions[args.sessionId]?.lastEntryId;
+		const fromEntryId = loadState(stateFile).sessions[args.sessionId]?.lastEntryId;
 		const span = serializeSpan(args.entries, fromEntryId, { maxChars: MAX_SPAN_CHARS });
 		if (span.chars === 0) return idle("nothing new to observe");
 
@@ -174,12 +176,19 @@ export class Observer {
 			.sort((a, b) => b.fm.created.localeCompare(a.fm.created))
 			.slice(0, MAX_MEMORY_LINES)
 			.map(m => m.statement);
-		const activeWork = lib.read(activeWorkPath(agentFolder, args.project))?.body;
+		const work = (getPath: typeof activeWorkPath) => {
+			const own = lib.read(getPath(agentFolder, args.project, args.sessionId));
+			if (own) return own.body;
+			// Before the first post-upgrade observation there was only one list.
+			const legacy = lib.read(getPath(agentFolder, args.project));
+			return legacy?.fm?.rollup ? undefined : legacy?.body;
+		};
+		const activeWork = work(activeWorkPath);
 		const user = buildUserMessage({
 			agentName: agentFolder,
 			project: args.project,
 			today: localDate(now),
-			openThreads: lib.read(threadsPath(agentFolder, args.project))?.body,
+			openThreads: work(threadsPath),
 			activeWork,
 			activeWorkGit: activeWork ? (await checkShas(activeWork, args.repo, { now }))?.text : undefined,
 			previousSummary: sessionRel ? sessionSummary(lib.read(sessionRel)?.body) : undefined,
@@ -194,44 +203,77 @@ export class Observer {
 			return idle(`model call failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		const costUsd = answer.costUsd;
-		state.spend[day] = (state.spend[day] ?? 0) + costUsd;
-
 		const parsed = parseObserverOutput(answer.text);
-		if (!parsed.ok) {
+		const summary = parsed.ok ? digest(parsed.value, args.entries, span.ids) : undefined;
+		return withLibraryWrite(lib.root, () => {
+			// Model calls overlap. Merge against the latest checkpoints and reject a
+			// stale answer for this session without losing its cost or rewinding it.
+			const state = loadState(stateFile);
+			const current = state.sessions[args.sessionId];
+			state.spend[day] = (state.spend[day] ?? 0) + costUsd;
+			if (!parsed.ok || current?.lastEntryId !== fromEntryId) {
+				saveState(stateFile, state);
+				const reason = parsed.ok ? "session already advanced" : `unusable answer: ${parsed.error}`;
+				return { ran: true, reason, costUsd, wrote: [], candidates: 0 };
+			}
+			const firstEntry = args.entries[0];
+			const sessionStart = firstEntry ? Date.parse(firstEntry.timestamp) : Number.NaN;
+			const wrote = applyObservation(parsed.value, {
+				lib,
+				memory,
+				agentFolder,
+				project: args.project,
+				sessionId: args.sessionId,
+				sessionDate: Number.isFinite(sessionStart) ? new Date(sessionStart) : now,
+				now,
+				spanFrom: entryMs(args.entries, span.firstId),
+				spanTo: entryMs(args.entries, span.ids[span.ids.length - 1]),
+				spanIds: span.ids,
+				awareness: summary,
+			});
+			const title = parsed.value.sessionTitle || current?.title;
+			if (span.lastId !== undefined) state.sessions[args.sessionId] = { lastEntryId: span.lastId, at: now.toISOString(), title };
 			saveState(stateFile, state);
-			return { ran: true, reason: `unusable answer: ${parsed.error}`, costUsd, wrote: [], candidates: 0 };
-		}
-		const firstEntry = args.entries[0];
-		const sessionStart = firstEntry ? Date.parse(firstEntry.timestamp) : Number.NaN;
-		const wrote = applyObservation(parsed.value, {
-			lib,
-			memory,
-			agentFolder,
-			project: args.project,
-			sessionId: args.sessionId,
-			sessionDate: Number.isFinite(sessionStart) ? new Date(sessionStart) : now,
-			now,
-			spanFrom: entryMs(args.entries, span.firstId),
-			spanTo: entryMs(args.entries, span.ids[span.ids.length - 1]),
-			spanIds: span.ids,
-		});
-		const title = parsed.value.sessionTitle || state.sessions[args.sessionId]?.title;
-		if (span.lastId !== undefined) state.sessions[args.sessionId] = { lastEntryId: span.lastId, at: now.toISOString(), title };
-		saveState(stateFile, state);
 
-		const run: ObserverRun = {
-			ran: true,
-			costUsd,
-			wrote,
-			candidates: wrote.filter(p => p.startsWith(`${agentFolder}/Memory/`)).length,
-		};
-		if (settings.autoCommit && wrote.length) {
-			const commit = this.#commit(lib.root, `${agentFolder}: notes for ${title || args.sessionId.slice(0, 8)}`);
-			if (commit.sha) run.committed = commit.sha;
-			if (commit.error) run.reason = `library commit failed: ${commit.error}`;
-		}
-		return run;
+			const run: ObserverRun = {
+				ran: true,
+				costUsd,
+				wrote,
+				candidates: wrote.filter(p => p.startsWith(`${agentFolder}/Memory/`)).length,
+			};
+			if (summary && span.lastId !== undefined) run.awareness = { summary, through: span.lastId };
+			if (settings.autoCommit && wrote.length) {
+				const commit = this.#commit(lib.root, `${agentFolder}: notes for ${title || args.sessionId.slice(0, 8)}`);
+				if (commit.sha) run.committed = commit.sha;
+				if (commit.error) run.reason = `library commit failed: ${commit.error}`;
+			}
+			return run;
+		});
 	}
+}
+
+/** Never forward the free-form summary, shared lists, tool arguments/results or
+ * quotations. Require a real speech citation and vocabulary from that speech. */
+function digest(output: ObserverOutput, entries: readonly SessionEntryLike[], ids: readonly string[]): string | undefined {
+	if (!output.awareness?.length) return undefined;
+	const lines = new Map<string, string>();
+	const words = (s: string) => s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+	for (const { kind, text, entryId } of output.awareness) {
+		if (lines.has(kind) || !ids.includes(entryId) || Buffer.byteLength(text) > 180) continue;
+		const msg = entries.find(e => e.id === entryId)?.message;
+		if (msg?.role !== "assistant" && msg?.role !== "user") continue;
+		if (msg.role === "user" && (msg.synthetic || msg.attribution === "agent")) continue;
+		if (kind === "Confirmed" && (msg.role !== "user" || !output.decisions.some(d => d.entryId === entryId))) continue;
+		if (redactSecrets(text) !== text || /[\p{C}<>`=$/\\;:]|\b(?:password|secret|token|credential|api[-_ ]?key|bearer|private key)\b/iu.test(text)) continue;
+		const source = contentText(msg.content).trim();
+		if (!source || source.toLowerCase() === text.toLowerCase()) continue;
+		const vocabulary = new Set(words(source));
+		const terms = words(text);
+		if (!terms.length || !terms.every(term => vocabulary.has(term))) continue;
+		if (terms.length >= 6 && source.toLowerCase().includes(text.toLowerCase())) continue;
+		lines.set(kind, `${kind}: ${text}`);
+	}
+	return [...lines.values()].join("; ") || undefined;
 }
 
 /** The summary paragraph of a session note body (text between the title and the first section). */

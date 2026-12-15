@@ -15,15 +15,23 @@ export const searchParams = (z: Z) =>
 	z.object({
 		query: z.string().describe("What to look for, in plain words or exact identifiers"),
 		sources: z
-			.array(z.enum(["memory", "notes", "sessions", "docs"]))
+			.array(z.enum(["memory", "notes", "sessions", "docs", "directory", "shared"]))
 			.optional()
 			.describe("Limit to these sources (default all)"),
+		sessionId: z.string().optional().describe("Limit to this conversation ID from the directory"),
+		project: z.string().optional().describe("Limit to this project ID, or an empty string for projectless chats"),
+		space: z.string().optional().describe("Search publications in the current named space only"),
+		offset: z.number().int().min(0).optional().describe("Skip this many directory or shared results when listing"),
 		includeHistory: z.boolean().optional().describe("Also return superseded, withdrawn and candidate memories"),
 		limit: z.number().int().min(1).max(30).optional(),
 	});
 export interface SearchParams {
 	query: string;
-	sources?: ("memory" | "notes" | "sessions" | "docs")[];
+	sources?: ("memory" | "notes" | "sessions" | "docs" | "directory" | "shared")[];
+	sessionId?: string;
+	project?: string;
+	space?: string;
+	offset?: number;
 	includeHistory?: boolean;
 	limit?: number;
 }

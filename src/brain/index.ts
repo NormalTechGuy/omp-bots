@@ -34,7 +34,7 @@ import { queryTerms, trigramMatch, wordsMatch } from "./tokenize";
  * trigram table. v3: notes take their project from a front matter
  * `project` too.
  */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 /** Reciprocal rank fusion constant. */
 const RRF_K = 60;
 const EMBED_BATCH = 32;
@@ -97,8 +97,9 @@ const VIA_ORDER: readonly Hit["via"][number][] = ["keyword", "vector", "link"];
 
 const SCHEMA = `
 CREATE TABLE units (
-	rowid INTEGER PRIMARY KEY,
+	rowid INTEGER PRIMARY KEY AUTOINCREMENT,
 	id TEXT NOT NULL UNIQUE,
+	session_id TEXT,
 	source TEXT NOT NULL,
 	path TEXT NOT NULL,
 	anchor TEXT,
@@ -134,11 +135,13 @@ CREATE TABLE files (
 	mark TEXT,
 	cwd TEXT,
 	session_project TEXT,
+	session_id TEXT,
 	PRIMARY KEY (source, path, project)
 );
 `;
 
 interface UnitRow {
+	session_id: string | null;
 	rowid: number;
 	id: string;
 	source: string;
@@ -159,6 +162,7 @@ interface UnitRow {
 }
 
 interface FileRow {
+	session_id: string | null;
 	source: string;
 	path: string;
 	project: string;
@@ -172,6 +176,8 @@ interface FileRow {
 
 /** What the context service remembers about an indexed source file, for incremental reconciles. */
 export interface FileState {
+	/** Authorized identity of the journal or session note at this path. */
+	sessionId?: string;
 	source: UnitSource;
 	/** Library-relative path, session file path or repo-relative doc path. */
 	path: string;
@@ -199,6 +205,11 @@ interface EmbedJob {
 	rowid: number;
 	hash: string;
 	text: string;
+}
+
+function embedJob(rowid: number, hash: string, d: UnitDraft): EmbedJob {
+	const text = d.source === "session" ? d.text : `${d.title}\n\n${d.text}`;
+	return { rowid, hash, text: text.slice(0, EMBED_MAX_CHARS) };
 }
 
 type Via = Hit["via"][number];
@@ -252,6 +263,7 @@ function metaOf(d: UnitDraft): string {
 		d.anchor ?? null,
 		d.kind,
 		d.project ?? null,
+		d.sessionId ?? null,
 		d.memoryKind ?? null,
 		d.state ?? null,
 		d.scope ?? null,
@@ -282,6 +294,8 @@ function byScoreThenId(a: Scored, b: Scored): number {
  * checked separately. Mirrors the SQL filter of #ftsList.
  */
 function eligible(row: UnitRow, q: SearchQuery): boolean {
+	if (q.sessionId !== undefined && row.session_id !== q.sessionId) return false;
+	if (q.onlyProject !== undefined && (row.project ?? "") !== q.onlyProject) return false;
 	if (q.project !== undefined && row.project !== null && row.project !== q.project) return false;
 	if (q.sources?.length && !q.sources.some(s => s === row.source)) return false;
 	if (q.kinds?.length && !q.kinds.includes(row.kind)) return false;
@@ -320,6 +334,8 @@ export interface IndexRerank {
 
 /** What a search may ask of its caller (ContextService), which can read unit text; the index stores none. */
 export interface SearchSource {
+	/** Check session provenance before scoring, reranking or following links. */
+	allowSession?(id: string): boolean;
 	/** The reranker's document for each unit (title and the text around the query terms); undefined when its source is gone. */
 	rerankDocs?(units: Unit[]): Promise<(string | undefined)[]>;
 }
@@ -374,9 +390,9 @@ export class BrainIndex {
 		this.#minSimilarity = opts.minSimilarity ?? DEFAULT_MIN_SIMILARITY;
 		this.#rerank = opts.rerank;
 		this.#temporal = opts.temporal === true ? {} : opts.temporal || undefined;
+		this.#db.run("PRAGMA busy_timeout = 5000");
 		this.#db.run("PRAGMA journal_mode = WAL");
 		this.#db.run("PRAGMA synchronous = NORMAL");
-		this.#db.run("PRAGMA busy_timeout = 5000");
 		const version = this.#db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
 		if (version !== SCHEMA_VERSION) this.#rebuild();
 	}
@@ -384,6 +400,8 @@ export class BrainIndex {
 	#rebuild(): void {
 		const db = this.#db;
 		db.transaction(() => {
+			// Another conversation may have finished the rebuild while this one waited for the writer.
+			if (db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version === SCHEMA_VERSION) return;
 			const names = (sql: string) => db.query<{ name: string }, []>(sql).all().map(r => r.name);
 			for (const name of names("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'")) {
 				db.run(`DROP TABLE IF EXISTS "${name}"`);
@@ -393,7 +411,7 @@ export class BrainIndex {
 			}
 			db.run(SCHEMA);
 			db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-		})();
+		}).immediate();
 	}
 
 	/**
@@ -405,7 +423,7 @@ export class BrainIndex {
 	 */
 	async upsert(units: UnitDraft[]): Promise<UpsertResult> {
 		const jobs: EmbedJob[] = [];
-		const result = this.#db.transaction(() => this.#upsertAll(units, jobs))();
+		const result = this.#db.transaction(() => this.#upsertAll(units, jobs)).immediate();
 		this.#enqueue(jobs);
 		return result;
 	}
@@ -428,25 +446,58 @@ export class BrainIndex {
 			}
 		}
 		const jobs: EmbedJob[] = [];
-		const result = this.#db.transaction(() => {
-			const counts = this.#upsertAll(units, jobs);
-			const keep = new Set(units.map(u => u.id));
-			const rows =
-				project === undefined
-					? this.#db.query<{ rowid: number; id: string }, [string, string]>("SELECT rowid, id FROM units WHERE source = ? AND path = ?").all(source, unitPath)
-					: this.#db
-							.query<{ rowid: number; id: string }, [string, string, string]>("SELECT rowid, id FROM units WHERE source = ? AND path = ? AND project = ?")
-							.all(source, unitPath, project);
-			let removed = 0;
-			for (const r of rows) {
-				if (keep.has(r.id)) continue;
-				this.#remove(r.rowid);
-				removed++;
-			}
-			return { ...counts, removed };
-		})();
+		const result = this.#db.transaction(() => this.#replace(source, unitPath, units, project, jobs)).immediate();
 		this.#enqueue(jobs);
 		return result;
+	}
+
+	#replace(source: UnitSource, unitPath: string, units: UnitDraft[], project: string | undefined, jobs: EmbedJob[]) {
+		const counts = this.#upsertAll(units, jobs);
+		const keep = new Set(units.map(u => u.id));
+		const rows = project === undefined
+			? this.#db.query<{ rowid: number; id: string }, [string, string]>("SELECT rowid, id FROM units WHERE source = ? AND path = ?").all(source, unitPath)
+			: this.#db.query<{ rowid: number; id: string }, [string, string, string]>("SELECT rowid, id FROM units WHERE source = ? AND path = ? AND project = ?")
+				.all(source, unitPath, project);
+		let removed = 0;
+		for (const r of rows) {
+			if (keep.has(r.id)) continue;
+			this.#remove(r.rowid);
+			removed++;
+		}
+		return { ...counts, removed };
+	}
+
+	/** Commit units and their cursor together, only if the source snapshot is still current under the writer lock. */
+	syncFile(f: FileState, units: UnitDraft[], current: () => boolean, mode: "replace" | "drop" | FileState = "replace"): number {
+		const jobs: EmbedJob[] = [];
+		const removed = this.#db.transaction(() => {
+			if (!current()) return 0;
+			if (typeof mode === "object") {
+				// A tail is only valid on top of the exact checkpoint from which it was read.
+				if (!this.#hasSnapshot(mode)) return 0;
+				this.#upsertAll(units, jobs);
+				this.#setFile(f);
+				return 0;
+			}
+			const result = this.#replace(f.source, f.path, units, f.source === "doc" ? f.project : undefined, jobs);
+			if (mode === "drop") this.#db.query("DELETE FROM files WHERE source = ? AND path = ? AND project = ?").run(f.source, f.path, f.project);
+			else if (result.added || result.updated || result.removed || !this.#hasSnapshot(f)) this.#setFile(f);
+			return result.removed;
+		}).immediate();
+		this.#enqueue(jobs);
+		return removed;
+	}
+
+	#hasSnapshot(f: FileState): boolean {
+		return !!this.#db.query(
+			`SELECT 1 FROM files WHERE source = ? AND path = ? AND project = ? AND size = ? AND mtime = ?
+			 AND session_id IS ? AND end_offset IS ? AND mark IS ? AND session_project IS ?`,
+		).get(f.source, f.path, f.project, f.size, f.mtimeMs, f.sessionId ?? null, f.endOffset ?? null, f.mark ?? null, f.sessionProject ?? null);
+	}
+
+	/** Remove a vanished or unauthorized snapshot, unless another writer has since replaced it. */
+	forget(f: FileState): number {
+		return this.syncFile(f, [], () => this.#hasSnapshot(f), "drop");
 	}
 
 	#upsertAll(units: UnitDraft[], jobs: EmbedJob[]): UpsertResult {
@@ -461,8 +512,8 @@ export class BrainIndex {
 				rowid = Number(
 					this.#db
 						.query(
-							`INSERT INTO units (id, source, path, anchor, kind, project, memory_kind, state, scope, title, ts, hash, meta, chars, line_offset, embed)
-							 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+							`INSERT INTO units (id, source, path, anchor, kind, project, memory_kind, state, scope, title, ts, hash, meta, chars, line_offset, embed, session_id)
+							 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 						)
 						.run(...this.#rowValues(d, hash, meta)).lastInsertRowid,
 				);
@@ -477,7 +528,7 @@ export class BrainIndex {
 					this.#db
 						.query(
 							`UPDATE units SET id = ?, source = ?, path = ?, anchor = ?, kind = ?, project = ?, memory_kind = ?, state = ?, scope = ?,
-							 title = ?, ts = ?, hash = ?, meta = ?, chars = ?, line_offset = ?, embed = ? WHERE rowid = ?`,
+							 title = ?, ts = ?, hash = ?, meta = ?, chars = ?, line_offset = ?, embed = ?, session_id = ? WHERE rowid = ?`,
 						)
 						.run(...this.#rowValues(d, hash, meta), rowid);
 					if (row.hash !== hash) this.#writeText(rowid, d, true);
@@ -492,8 +543,7 @@ export class BrainIndex {
 			if (!model) continue;
 			const vec = this.#db.query<{ hash: string }, [number, string]>("SELECT hash FROM vectors WHERE rowid = ? AND model = ?").get(rowid, model);
 			if (vec?.hash === hash) continue;
-			const text = d.source === "session" ? d.text : `${d.title}\n\n${d.text}`;
-			jobs.push({ rowid, hash, text: text.slice(0, EMBED_MAX_CHARS) });
+			jobs.push(embedJob(rowid, hash, d));
 		}
 		return counts;
 	}
@@ -516,6 +566,7 @@ export class BrainIndex {
 			d.text.length,
 			d.offset ?? null,
 			d.embed ? 1 : 0,
+			d.sessionId ?? (d.source === "session" ? /^s:([^/]+)\//.exec(d.id)?.[1] : null) ?? null,
 		];
 	}
 
@@ -607,12 +658,12 @@ export class BrainIndex {
 			const done = vecs;
 			this.#db.transaction(() => {
 				batch.forEach((job, i) => this.#writeVector(embedder.model, job, done[i]));
-			})();
+			}).immediate();
 		}
 	}
 
 	#writeVector(model: string, job: EmbedJob, raw: Float32Array | undefined): void {
-		const unit = this.#db.query<{ hash: string }, [number]>("SELECT hash FROM units WHERE rowid = ?").get(job.rowid);
+		const unit = this.#db.query<{ hash: string }, [number]>("SELECT hash FROM units WHERE rowid = ? AND embed = 1").get(job.rowid);
 		const vec = raw && normalize(raw);
 		if (unit?.hash !== job.hash || !vec) return;
 		const blob = new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
@@ -630,7 +681,7 @@ export class BrainIndex {
 	 * their current text, in rowid order after `afterRowid` (default 0), at
 	 * most `limit`. Empty without an embedder, while embeddings are queued,
 	 * and for 10 minutes after the embedder failed. The caller re-reads their
-	 * text and upserts it, which queues them.
+	 * text for backfill without replacing newer versions of these rows.
 	 */
 	missingVectors(limit: number, afterRowid = 0): Unit[] {
 		const model = this.#embedder?.model;
@@ -642,6 +693,16 @@ export class BrainIndex {
 			)
 			.all(model, afterRowid, limit)
 			.map(r => this.#toUnit(r));
+	}
+
+	/** Queue only matching source versions. The writer checks each row again after embedding. */
+	backfill(missing: Unit[], read: (unit: Unit) => UnitDraft | undefined): void {
+		const jobs: EmbedJob[] = [];
+		for (const unit of missing) {
+			const draft = read(unit);
+			if (draft?.embed && unitHash(draft.title, draft.text) === unit.hash) jobs.push(embedJob(unit.rowid, unit.hash, draft));
+		}
+		this.#enqueue(jobs);
 	}
 
 	// ---- search -------------------------------------------------------------------------
@@ -710,6 +771,7 @@ export class BrainIndex {
 		}
 		const inView = this.#inViewKeys(q);
 		const visible = (row: UnitRow): boolean => {
+			if (src.allowSession && (row.source === "session" || row.kind === "session-note") && (!row.session_id || !src.allowSession(row.session_id))) return false;
 			const key = inView && messageKey(row);
 			return !key || !inView.has(key);
 		};
@@ -717,7 +779,7 @@ export class BrainIndex {
 		const seeds: Scored[] = [];
 		for (const [rowid, e] of fused) {
 			const row = this.#row(rowid);
-			if (!row || !visible(row)) continue;
+			if (!row || !eligible(row, q) || !visible(row)) continue;
 			if (!relevance) {
 				seeds.push({ row, score: e.score, via: e.via });
 				continue;
@@ -741,7 +803,7 @@ export class BrainIndex {
 		for (const s of seeds) {
 			if (current(s.row, q)) add(s.row, s.score, s.via);
 			else if (s.row.state === "superseded") {
-				for (const next of this.#successors(s.row.rowid)) if (eligible(next, q) && current(next, q)) add(next, s.score, ["link"]);
+				for (const next of this.#successors(s.row.rowid)) if (eligible(next, q) && visible(next) && current(next, q)) add(next, s.score, ["link"]);
 			}
 		}
 		const rr = this.#rerank;
@@ -852,6 +914,14 @@ export class BrainIndex {
 	#ftsList(table: "fts_words" | "fts_tri", match: string, q: SearchQuery, depth: number): number[] {
 		const where: string[] = [];
 		const params: (string | number)[] = [match];
+		if (q.sessionId !== undefined) {
+			where.push("u.session_id = ?");
+			params.push(q.sessionId);
+		}
+		if (q.onlyProject !== undefined) {
+			where.push("IFNULL(u.project, '') = ?");
+			params.push(q.onlyProject);
+		}
 		if (q.project !== undefined) {
 			where.push("(u.project IS NULL OR u.project = ?)");
 			params.push(q.project);
@@ -1052,6 +1122,7 @@ export class BrainIndex {
 			hash: row.hash,
 			chars: row.chars,
 		};
+		if (row.session_id !== null) unit.sessionId = row.session_id;
 		if (row.anchor !== null) unit.anchor = row.anchor;
 		if (row.project !== null) unit.project = row.project;
 		const memoryKind = MEMORY_KINDS.find(k => k === row.memory_kind);
@@ -1086,6 +1157,7 @@ export class BrainIndex {
 			.all(source)
 			.map(r => {
 				const f: FileState = { source, path: r.path, project: r.project, size: r.size, mtimeMs: r.mtime };
+				if (r.session_id !== null) f.sessionId = r.session_id;
 				if (r.end_offset !== null) f.endOffset = r.end_offset;
 				if (r.mark !== null) f.mark = r.mark;
 				if (r.cwd !== null) f.cwd = r.cwd;
@@ -1095,18 +1167,13 @@ export class BrainIndex {
 	}
 
 	/** Remember (insert or replace) a file's state. */
-	setFile(f: FileState): void {
+	#setFile(f: FileState): void {
 		this.#db
 			.query(
-				`INSERT OR REPLACE INTO files (source, path, project, size, mtime, end_offset, mark, cwd, session_project)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT OR REPLACE INTO files (source, path, project, size, mtime, end_offset, mark, cwd, session_project, session_id)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			)
-			.run(f.source, f.path, f.project, f.size, f.mtimeMs, f.endOffset ?? null, f.mark ?? null, f.cwd ?? null, f.sessionProject ?? null);
-	}
-
-	/** Forget a file's state (its units are removed separately with replacePath). */
-	dropFile(source: UnitSource, filePath: string, project: string): void {
-		this.#db.query("DELETE FROM files WHERE source = ? AND path = ? AND project = ?").run(source, filePath, project);
+			.run(f.source, f.path, f.project, f.size, f.mtimeMs, f.endOffset ?? null, f.mark ?? null, f.cwd ?? null, f.sessionProject ?? null, f.sessionId ?? null);
 	}
 
 	/** Close the database and the embedder (owned by the index from construction). Idempotent. */

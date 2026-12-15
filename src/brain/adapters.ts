@@ -163,7 +163,8 @@ export function noteUnits(note: LibraryNote, rel: string, agentFolder: string): 
 		timeText(fm?.date) ??
 		/^\d{4}-\d{2}-\d{2}/.exec(title)?.[0] ??
 		new Date(note.mtimeMs).toISOString();
-	const base = { source: "library" as const, path: rel, kind, ts, embed: true, ...(project ? { project } : {}) };
+	const sessionId = kind === "session-note" && typeof fm?.session === "string" ? fm.session : undefined;
+	const base = { source: "library" as const, path: rel, kind, ts, embed: true, ...(project ? { project } : {}), ...(sessionId ? { sessionId } : {}) };
 	if (kind === "memory") {
 		const text = note.body.trim();
 		const memoryKind = MEMORY_KINDS.find(k => k === fm?.kind);
@@ -266,6 +267,7 @@ export function entryUnit(entry: SessionEntryLike, ctx: EntryContext): UnitDraft
 	if (!text) return undefined;
 	const unit: UnitDraft = {
 		id: `s:${ctx.sessionId}/${entry.id}`,
+		sessionId: ctx.sessionId,
 		source: "session",
 		path: ctx.file,
 		kind,
@@ -297,31 +299,79 @@ const HEADER_LINES = 8;
 const HEADER_MAX_BYTES = 1024 * 1024;
 const CHUNK = 64 * 1024;
 
-/** Session id and cwd from the file's header entry, or undefined when there is none yet. */
-function readSessionHeader(file: string): { sessionId: string; cwd: string } | undefined {
-	const fd = fs.openSync(file, "r");
+/** Main journals only. A directory named for an adjacent journal contains its subagents. */
+export function sessionFiles(dirs: readonly string[]): string[] {
+	const out: string[] = [];
+	const walk = (dir: string): void => {
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(dir, { withFileTypes: true });
+		} catch (err) {
+			if (isMissing(err)) return;
+			throw err;
+		}
+		const names = new Set(entries.map(e => e.name));
+		for (const e of entries) {
+			if (e.isDirectory()) {
+				if (!names.has(`${e.name}.jsonl`)) walk(path.join(dir, e.name));
+			} else if (e.isFile() && e.name.endsWith(".jsonl")) out.push(path.join(dir, e.name));
+		}
+	};
+	for (const dir of dirs) walk(dir);
+	return out.sort();
+}
+
+interface SessionHeader {
+	sessionId: string;
+	cwd: string;
+	parentSession?: string;
+	timestamp?: string;
+}
+
+/** Keep header and contents on one descriptor, even if omp atomically replaces the file. */
+export function withJournal<T>(file: string, read: (fd: number, header: SessionHeader) => T): T | undefined {
+	let fd: number;
+	try {
+		fd = fs.openSync(file, "r");
+	} catch (err) {
+		if (isMissing(err)) return undefined;
+		throw err;
+	}
 	try {
 		let pending = Buffer.alloc(0);
 		let lines = 0;
-		const buf = Buffer.alloc(CHUNK);
+		const buf = Buffer.allocUnsafe(4096);
 		for (let pos = 0; pos < HEADER_MAX_BYTES; ) {
-			const n = fs.readSync(fd, buf, 0, CHUNK, pos);
+			const n = fs.readSync(fd, buf, 0, buf.length, pos);
 			if (n === 0) return undefined;
 			pos += n;
-			pending = Buffer.concat([pending, buf.subarray(0, n)]);
+			pending = pending.length ? Buffer.concat([pending, buf.subarray(0, n)]) : buf.subarray(0, n);
 			let nl = pending.indexOf(10);
 			while (nl >= 0) {
 				const e = parseSessionLine(pending.toString("utf8", 0, nl));
-				if (e?.type === "session" && typeof e.id === "string") return { sessionId: e.id, cwd: typeof e.cwd === "string" ? e.cwd : "" };
+				if (e?.type === "session") {
+					if (typeof e.id !== "string" || !e.id || e.id.includes("/")) return undefined;
+					return read(fd, {
+						sessionId: e.id,
+						cwd: typeof e.cwd === "string" ? e.cwd : "",
+						...(typeof e.parentSession === "string" ? { parentSession: e.parentSession } : {}),
+						...(typeof e.timestamp === "string" ? { timestamp: e.timestamp } : {}),
+					});
+				}
 				if (++lines >= HEADER_LINES) return undefined;
 				pending = pending.subarray(nl + 1);
 				nl = pending.indexOf(10);
 			}
+			if (pending.length && pending.buffer === buf.buffer) pending = Buffer.from(pending);
 		}
 		return undefined;
 	} finally {
 		fs.closeSync(fd);
 	}
+}
+
+export function readSessionHeader(file: string): SessionHeader | undefined {
+	return withJournal(file, (_, header) => header);
 }
 
 /**
@@ -346,8 +396,8 @@ export function parseSessionLine(line: string): SessionEntryLike | undefined {
  * undefined when the offset is at or past the end of the file or the line is
  * not complete yet.
  */
-export function readLineAt(file: string, offset: number): string | undefined {
-	const fd = fs.openSync(file, "r");
+export function readLineAt(file: string | number, offset: number): string | undefined {
+	const fd = typeof file === "number" ? file : fs.openSync(file, "r");
 	try {
 		const size = fs.fstatSync(fd).size;
 		const parts: Buffer[] = [];
@@ -365,7 +415,7 @@ export function readLineAt(file: string, offset: number): string | undefined {
 		}
 		return undefined;
 	} finally {
-		fs.closeSync(fd);
+		if (typeof file !== "number") fs.closeSync(fd);
 	}
 }
 
@@ -378,24 +428,21 @@ export function readLineAt(file: string, offset: number): string | undefined {
  */
 export function sessionUnits(file: string, opts: { projectOf: (cwd: string) => string | undefined; fromOffset?: number }): SessionRead {
 	const start = opts.fromOffset ?? 0;
-	const header = readSessionHeader(file);
-	if (!header) return { units: [], endOffset: start, sessionId: "", cwd: "" };
-	const project = opts.projectOf(header.cwd);
-	const fd = fs.openSync(file, "r");
-	let buf: Buffer;
-	try {
-		const size = fs.fstatSync(fd).size;
-		buf = Buffer.alloc(Math.max(0, size - start));
-		let read = 0;
-		while (read < buf.length) {
-			const n = fs.readSync(fd, buf, read, buf.length - read, start + read);
-			if (n === 0) break;
-			read += n;
-		}
-		buf = buf.subarray(0, read);
-	} finally {
-		fs.closeSync(fd);
+	return withJournal(file, (fd, header) => journalUnits(file, fd, header, opts.projectOf(header.cwd), start))
+		?? { units: [], endOffset: start, sessionId: "", cwd: "" };
+}
+
+/** Read only after authorization of the header on this descriptor. */
+export function journalUnits(file: string, fd: number, header: SessionHeader, project: string | undefined, start = 0): SessionRead {
+	const size = fs.fstatSync(fd).size;
+	let buf = Buffer.allocUnsafe(Math.max(0, size - start));
+	let read = 0;
+	while (read < buf.length) {
+		const n = fs.readSync(fd, buf, read, buf.length - read, start + read);
+		if (n === 0) break;
+		read += n;
 	}
+	buf = buf.subarray(0, read);
 	const units: UnitDraft[] = [];
 	let pos = 0;
 	let nl = buf.indexOf(10, pos);

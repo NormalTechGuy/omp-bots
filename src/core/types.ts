@@ -392,6 +392,8 @@ export interface UnitDraft {
 	/** library: note kind ("memory", "log", "session-note", "threads", "note"); session: "owner" | "agent" | "tool" | "summary"; doc: "doc". */
 	kind: string;
 	project?: string;
+	/** Source conversation of a journal entry or session note. */
+	sessionId?: string;
 	/** Memory fields (library memory notes only). */
 	memoryKind?: MemoryKind;
 	state?: MemoryState;
@@ -418,6 +420,10 @@ export interface SearchQuery {
 	text: string;
 	/** Current project id; units of other projects are excluded. */
 	project?: string;
+	/** Restrict to this session's journal and notes, across projects by default. */
+	sessionId?: string;
+	/** Exact project filter, excluding global items. Empty string matches unassigned items. */
+	onlyProject?: string;
 	sources?: UnitSource[];
 	/** Unit kinds to include (default all). */
 	kinds?: string[];

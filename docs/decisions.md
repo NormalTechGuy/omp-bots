@@ -8,7 +8,8 @@ omp already has named profiles, deterministic session ids (`--session-id`), sess
 session lease, subagents, async jobs, an auth broker and an extension API with hooks for every
 request (`context`), every prompt (`before_agent_start`) and compaction (`session_before_compact`).
 An agent is therefore a profile plus this extension. The launcher (`bin/omp-bots`) only adds what
-omp lacks: one conversation per (agent, project) reopened by a button, and a single-instance lock.
+omp lacks: a selected conversation per (agent, project) reopened by a button, and ownership
+per conversation so different sessions can run in parallel.
 
 ## D2. The context window is a cache-aware view, not the memory
 

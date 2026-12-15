@@ -1,6 +1,7 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { sessionUnits } from "../../src/brain/adapters";
 import { BrainIndex } from "../../src/brain/index";
 import { ContextService, excerpt, formatBundle } from "../../src/brain/service";
 import type { BundleItem, Embedder } from "../../src/core/types";
@@ -13,7 +14,7 @@ afterEach(() => {
 	for (const i of open.splice(0)) i.close();
 });
 
-function setup(embedder: Embedder | null = null) {
+function setup(embedder: Embedder | null = null, policy: { allowSession?: (id: string, automatic: boolean) => boolean; sessionProject?: (id: string) => string | undefined } = {}) {
 	const root = tempDir("service");
 	const lib = new DirLibrary(path.join(root, "Agents"));
 	const sessions = path.join(root, "sessions");
@@ -22,6 +23,7 @@ function setup(embedder: Embedder | null = null) {
 	const index = new BrainIndex({ dbPath: path.join(root, "Agents", ".omp-bots", "pm.sqlite"), embedder });
 	open.push(index);
 	const service = new ContextService({
+		...policy,
 		index,
 		lib,
 		agentFolder: "PM",
@@ -94,6 +96,115 @@ describe("reconcile", () => {
 		expect(b).toBe(c);
 		expect((await a).library).toBe(1);
 		expect((await b).library).toBe(0);
+	});
+});
+
+describe("session boundaries", () => {
+	test("unknown, private and unattributed session material never enters the index or embedder; revocation covers cached hits and direct refs", async () => {
+		const emb = new ConceptEmbedder();
+		let authorized = true;
+		const { lib, sessions, repo, service, index } = setup(emb, { allowSession(id) {
+			if (!authorized) throw new Error("registry unavailable");
+			return id === SID;
+		} });
+		writeSession(sessions, SID, repo, [userText("u1", "deploy visiblecanary")]);
+		writeSession(sessions, "private", repo, [userText("u2", "deploy hiddenwren")]);
+		lib.write("PM/Sessions/open.md", { session: SID }, "deploy visiblecanary");
+		lib.write("PM/Sessions/private.md", { session: "private" }, "deploy hiddenwren");
+		lib.write("PM/Sessions/unknown.md", null, "deploy hiddenwren");
+		await service.reconcile();
+		await index.embedded();
+		expect(index.files("session").map(f => f.sessionId)).toEqual([SID]);
+		expect(index.files("library").map(f => f.path)).toEqual(["PM/Sessions/open.md"]);
+		expect(emb.texts.join("\n")).not.toContain("hiddenwren");
+		expect((await service.search({ text: "deploy", sessionId: SID })).map(i => i.ref).sort()).toEqual(["l:PM/Sessions/open.md", `s:${SID}/u1`]);
+		authorized = false;
+		expect(await service.search({ text: "deploy" })).toEqual([]);
+		expect(await service.search({ text: "deploy", auto: true })).toEqual([]);
+		expect(await service.recall(`s:${SID}/u1`)).toBeUndefined();
+		expect(await service.recall("l:PM/Sessions/open.md")).toBeUndefined();
+		await service.reconcile();
+		expect(index.unit(`s:${SID}/u1`)).toBeUndefined();
+		expect(index.unit("l:PM/Sessions/open.md")).toBeUndefined();
+	});
+
+	test("archived sessions remain searchable explicitly without automatic prompt recall", async () => {
+		const { sessions, repo, service } = setup(null, { allowSession: (_id, automatic) => !automatic });
+		writeSession(sessions, SID, repo, [userText("u1", "archivedquartz")]);
+		await service.reconcile();
+		expect(await service.search({ text: "archivedquartz", auto: true })).toEqual([]);
+		expect((await service.search({ text: "archivedquartz" }))[0]?.ref).toBe(`s:${SID}/u1`);
+	});
+
+	test("vector backfill cannot reintroduce orphaned rows from an older, unrestricted writer", async () => {
+		const { root, lib, sessions, repo, index } = setup();
+		const file = writeSession(sessions, SID, repo, [userText("u1", "deploy orphanwren")]);
+		const emb = new ConceptEmbedder();
+		const second = new BrainIndex({ dbPath: path.join(root, "Agents", ".omp-bots", "pm.sqlite"), embedder: emb });
+		open.push(second);
+		// A legacy writer could commit its units before recording the file checkpoint.
+		await index.upsert(sessionUnits(file, { projectOf: () => undefined }).units);
+		expect(second.missingVectors(1)[0]?.id).toBe(`s:${SID}/u1`);
+		const restricted = new ContextService({ index: second, lib, sessionsDirs: [sessions], agentFolder: "PM", projects: {}, allowSession: () => false });
+		await restricted.reconcile();
+		await second.embedded();
+		expect(emb.texts).toEqual([]);
+		expect(await restricted.search({ text: "orphanwren" })).toEqual([]);
+		expect(await restricted.recall(`s:${SID}/u1`)).toBeUndefined();
+	});
+
+	test("a replaced journal with the same entry id and byte offset cannot impersonate an allowed session", async () => {
+		const { lib, sessions, repo, service, index } = setup(null, { allowSession: id => id === SID });
+		const file = writeSession(sessions, SID, repo, [userText("u1", "oldcanary")]);
+		lib.write("PM/Sessions/work.md", { session: SID }, "oldcanary");
+		await service.reconcile();
+		const denied = "x".repeat(SID.length);
+		fs.writeFileSync(file, sessionText(denied, repo, [userText("u1", "privatecanary")]));
+		lib.write("PM/Sessions/work.md", { session: denied }, "privatecanary");
+		expect(await service.recall(`s:${SID}/u1`)).toBeUndefined();
+		expect(await service.recall("l:PM/Sessions/work.md")).toBeUndefined();
+		expect(await service.search({ text: "oldcanary" })).toEqual([]);
+		await service.reconcile();
+		expect(index.files("session")).toEqual([]);
+		expect(index.unit(`s:${denied}/u1`)).toBeUndefined();
+	});
+
+	test("exact filters apply before limits and links, including notes and registry projects sharing one cwd", async () => {
+		const { lib, sessions, repo, service } = setup(null, {
+			allowSession: () => true,
+			sessionProject: id => id === SID ? "globex" : id === "bare" ? "" : "acme-api",
+		});
+		writeSession(sessions, "other", repo, Array.from({ length: 80 }, (_, i) => userText(`o${i}`, "canary")));
+		writeSession(sessions, "bare", repo, [userText("b", "canary")]);
+		writeSession(sessions, SID, repo, [userText("u", "owner confirmed canary [[Global]]")]);
+		lib.write("PM/Sessions/target.md", { session: SID }, "owner confirmed canary note [[Global]]");
+		lib.write("PM/Global.md", null, "canary");
+		await service.reconcile();
+		const target = ["l:PM/Sessions/target.md", `s:${SID}/u`];
+		expect((await service.search({ text: "canary", sessionId: SID, limit: 2 })).map(i => i.ref).sort()).toEqual(target);
+		expect((await service.search({ text: "canary", onlyProject: "globex" })).map(i => i.ref).sort()).toEqual(target);
+		expect(await service.search({ text: "canary", sessionId: SID, onlyProject: "" })).toEqual([]);
+		expect((await service.search({ text: "canary", onlyProject: "" })).map(i => i.ref).sort()).toEqual(["l:PM/Global.md", "s:bare/b"]);
+	});
+
+	test("a stale writer cannot discard another connection's committed tail or advance over an incomplete line", async () => {
+		const { root, lib, sessions, repo, index, service } = setup();
+		const file = writeSession(sessions, SID, repo, [userText("u1", "first")]);
+		await service.reconcile();
+		const first = index.files("session")[0]!;
+		const second = new BrainIndex({ dbPath: path.join(root, "Agents", ".omp-bots", "pm.sqlite") });
+		open.push(second);
+		const sibling = new ContextService({ index: second, lib, sessionsDirs: [sessions], agentFolder: "PM", projects: { "acme-api": { path: repo } } });
+		const tail = JSON.stringify(userText("u3", "secondcanary"));
+		fs.appendFileSync(file, `${JSON.stringify(userText("u2", "firstcanary"))}\n${tail.slice(0, 30)}`);
+		await sibling.reconcile();
+		expect(index.forget(first)).toBe(0);
+		expect((await service.recall(`s:${SID}/u2`))?.text).toBe("firstcanary");
+		expect(await service.recall(`s:${SID}/u3`)).toBeUndefined();
+		fs.appendFileSync(file, `${tail.slice(30)}\n`);
+		await Promise.all([service.reconcile(), sibling.reconcile()]);
+		expect((await sibling.recall(`s:${SID}/u3`))?.text).toBe("secondcanary");
+		expect(second.files("session")[0]?.endOffset).toBe(fs.statSync(file).size);
 	});
 });
 

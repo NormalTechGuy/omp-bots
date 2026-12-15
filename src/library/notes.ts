@@ -14,6 +14,7 @@ import * as path from "node:path";
 import type { LibraryReader } from "../core/types";
 import { parseFrontMatter, serializeNote, wikiTarget } from "./frontmatter";
 import { ensureGitignore } from "./git";
+import { withLibraryWrite } from "./write-lock";
 
 export interface NoteFile {
 	/** Library-relative path, forward slashes. */
@@ -217,7 +218,7 @@ export class Library implements LibraryReader {
 	write(rel: string, fm: Record<string, unknown> | null, body: string): NoteFile {
 		const norm = normalizeRel(rel);
 		if (norm === "") throw new Error("cannot write the library root");
-		return this.put(norm, serializeNote(fm, body), true);
+		return withLibraryWrite(this.root, () => this.put(norm, serializeNote(fm, body), true));
 	}
 
 	/**
@@ -229,6 +230,10 @@ export class Library implements LibraryReader {
 	append(rel: string, text: string, fmIfNew?: Record<string, unknown>): NoteFile {
 		const norm = normalizeRel(rel);
 		if (norm === "") throw new Error("cannot write the library root");
+		return withLibraryWrite(this.root, () => this.appendLocked(norm, text, fmIfNew));
+	}
+
+	private appendLocked(norm: string, text: string, fmIfNew?: Record<string, unknown>): NoteFile {
 		const existing = this.read(norm);
 		if (!existing) return this.put(norm, serializeNote(fmIfNew ?? null, text), true);
 		const raw = fs.readFileSync(existing.abs, "utf8");
@@ -260,13 +265,15 @@ export class Library implements LibraryReader {
 	 * per write). Used for bulk writes such as imports.
 	 */
 	batch<T>(fn: () => T): T {
-		this.batchDepth++;
-		try {
-			return fn();
-		} finally {
-			this.batchDepth--;
-			if (this.batchDepth === 0) this.ledger.save();
-		}
+		return withLibraryWrite(this.root, () => {
+			this.batchDepth++;
+			try {
+				return fn();
+			} finally {
+				this.batchDepth--;
+				if (this.batchDepth === 0) this.ledger.save();
+			}
+		});
 	}
 
 	/**
@@ -341,6 +348,10 @@ export class Library implements LibraryReader {
 	 * overwrites an existing file; `.gitignore` only gains missing lines.
 	 */
 	ensureScaffold(opts: { agentFolder: string; agentName: string; projects: string[] }): void {
+		this.batch(() => this.scaffold(opts));
+	}
+
+	private scaffold(opts: { agentFolder: string; agentName: string; projects: string[] }): void {
 		const folder = normalizeRel(opts.agentFolder);
 		if (folder === "") throw new Error("agentFolder must not be the library root");
 		const name = opts.agentName;

@@ -23,7 +23,7 @@ session)
 	if [ -n "\${FAKE_OMP_HELD:-}" ]; then printf '{"held":["%s"]}\\n' "\${@: -1}"; else echo '{"held":[]}'; fi
 	exit 0 ;;
 esac
-if [ -n "\${FAKE_OMP_SLEEP:-}" ]; then echo $$ > "$FAKE_OMP_DIR/pid"; exec sleep "$FAKE_OMP_SLEEP"; fi
+if [ -n "\${FAKE_OMP_SLEEP:-}" ]; then echo $$ > "$FAKE_OMP_DIR/pid"; echo ready; exec sleep "$FAKE_OMP_SLEEP"; fi
 exit 0
 `;
 

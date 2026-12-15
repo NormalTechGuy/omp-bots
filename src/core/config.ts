@@ -145,7 +145,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 	return parseConfig(text, file);
 }
 
-function realOrResolved(p: string): string {
+export function realOrResolved(p: string): string {
 	try {
 		return fs.realpathSync(p);
 	} catch {

@@ -13,7 +13,7 @@ and the Tern plugin.
 
 | Part | Where | What it does |
 | --- | --- | --- |
-| Launcher | `bin/omp-bots` | One fixed conversation per (agent, project), single instance, session pointer, renders identity |
+| Launcher | `bin/omp-bots` | Concurrent conversations, one writer per session, selected chat per project, renders identity |
 | Tern plugin | `tern-plugin/` | Button, palette commands, shortcut, status |
 | Profile templates | `agents/<agent>/` | Identity, worker roles, playbooks, profile settings |
 | Extension | `src/extension/index.ts` | Wires everything below into omp's hooks |
@@ -161,8 +161,8 @@ the whole prefix (cache read $0.20/M); a change in the middle re-writes everythi
 - Pointers name a recall id: `brain_recall("t:<id>")` returns the original word for word from the
   session journal, images included, with each image's sha256 and its file in omp's blob store.
 - **Fold**: when omp decides to compact (stored history past its threshold), `session_before_compact`
-  returns our own compaction: a deterministic summary built from the library (active work, open
-  threads, recent log days) plus pointers, with no model call. If the library has nothing for the
+  returns our own compaction: a deterministic summary built from that conversation's active work,
+  threads and session note plus pointers, with no model call. If the library has nothing for the
   span, omp's own compaction runs.
 - Recall results and live-state notes are appended at the end of the context
   (`before_agent_start` message), never inserted earlier.
@@ -182,9 +182,12 @@ recorded per day in its state file.
 
 ## Isolation
 
-- Projects: session units, library project folders and `project:<id>` memories are filtered to
-  the current project; `all` memories and `_shared` apply everywhere.
-- Agents: one library folder, one index and one profile per agent.
+- Ordinary recall defaults to the current project. Session references allow explicit retrieval
+  across projects within the same scope. The provider view gets a bounded directory at the
+  current turn, not a permanent transcript entry.
+- Private sessions and each bot's named spaces use isolated libraries and indexes. The
+  original owner preferences and bot identity remain available. Cross-bot content requires
+  publication and a fresh permission check, not a search over another bot's files.
 - Subagents (workers): the extension's context engine, recall and memory tools are inactive in
   subagents; memory-write tools are blocked there.
 

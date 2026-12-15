@@ -42,6 +42,21 @@ local function call(s, cx, req)
 			s.error = if r.timed_out then "Host timed out. Refresh before trying again." else "Could not read host response. Check the omp-bots installation."
 		elseif result.error then
 			s.error = result.error
+		elseif result.menu then
+			local menu = result.menu
+			s.text = nil
+			if menu.launch then
+				local target = menu.launch
+				local owner = if target.running then target.pane or "busy" else "start"
+				cx:open("omp-bots://launch/" .. target.agent .. "/" .. target.id .. "/" .. owner, { window = s.window })
+				if s.shortcut then cx:exit(0); return end
+				if s.page == "menu" then
+					call(s, cx, { op = "menu", action = { page = "sessions", agent = target.agent } })
+				end
+			else
+				s.menu, s.page = menu, "menu"
+				if menu.input then edit(s, cx, menu.input.value) end
+			end
 		elseif result.saved then
 			s.notice = "Saved " .. result.saved .. "."
 			s.draft, s.messages, s.text, s.bot = nil, nil, nil, nil
@@ -56,7 +71,7 @@ local function call(s, cx, req)
 		elseif result.draft then
 			s.draft, s.page, s.group, s.text, s.messages = result.draft, "review", nil, nil, nil
 		else
-			s.list, s.page = result, "home"
+			s.list, s.page, s.menu = result, "home", nil
 		end
 		cx:render()
 	end)
@@ -83,22 +98,47 @@ local function view(s, cx)
 			add(ui.row({ heading, ui.node("row", { grow = 1 }), button("Refresh", "home"), button("New bot", "newBot", true) }))
 		end
 		if s.notice then add(ui.text({ ui.span(s.notice, "success") })) end
+		add(button("Shared spaces", "spaces"))
 		add(ui.rule("On this host"))
 		local archived, count = 0, 0
 		for i, bot in s.list.bots do
 			if bot.archived then archived += 1 else
 				count += 1
 				local name = ui.text({ ui.span(bot.name, "strong"), ui.span("  " .. bot.id, "muted") })
-				local open, settings = button("Launch / resume", "open=" .. i), button("Settings", "bot=" .. i)
-				if cx.cols < 52 then
-					add(ui.col({ name, ui.row({ open, settings }) }))
+				local open, sessions, settings = button("Open", "open=" .. i), button("Sessions", "sessions=" .. i), button("Settings", "bot=" .. i)
+				local colleagues = button("Colleagues", "colleagues=" .. i)
+				if cx.cols < 76 then
+					add(name)
+					add(ui.row({ open, sessions }))
+					add(ui.row({ colleagues, settings }))
 				else
-					add(ui.row({ name, ui.node("row", { grow = 1 }), open, settings }))
+					add(ui.row({ name, ui.node("row", { grow = 1 }), open, sessions, colleagues, settings }))
 				end
 			end
 		end
 		if count == 0 then add(muted("Create a bot for any kind of work. No project required.")) end
 		if archived > 0 then add(button("Archived bots (" .. archived .. ")", "archived")) end
+	elseif s.page == "menu" then
+		local menu = s.menu
+		add(ui.text({ ui.span(menu.title, "title") }))
+		if menu.detail then add(ui.text(menu.detail)) end
+		for i, item in menu.items do
+			local label = item.label
+			if utf8.len(label) > math.max(12, cx.cols - 8) then
+				add(ui.text(label))
+				label = "Select " .. i
+			end
+			add(button(label, "menuItem=" .. i))
+			if item.detail then add(muted(item.detail)) end
+		end
+		if menu.input then
+			add(ui.text(menu.input.label))
+			add(ui.node(if menu.input.multiline then "editor" else "input", { key = "entry", text = s.text, cursor = s.cursor, maxLines = 12, placeholder = "Type here" }))
+			dock = { button("Cancel", "menuBack"), button("Continue", "menuApply", true) }
+		else
+			dock = { button("Back", "menuBack") }
+			if menu.back then table.insert(dock, button("Bots", "home")) end
+		end
 	elseif s.page == "newBot" then
 		add(ui.rule("Create a bot"))
 		add(button("AI interview", "ai", true))
@@ -120,7 +160,7 @@ local function view(s, cx)
 		add(button("Duplicate", "duplicate"))
 		add(button("Save as template", "template"))
 		add(muted("Copies omit private SOUL, environment, history and workspace."))
-		add(button("Archive", "archive"))
+		add(button("Archive bot", "archive"))
 		dock = { button("Back", "home") }
 	elseif s.page == "archived" then
 		add(ui.rule("Archived bots"))
@@ -179,11 +219,19 @@ end
 local function action(s, act, value, cx)
 	s.notice, s.error = nil, nil
 	local i = tonumber(value or "")
-	if act == "home" then
-		s.draft, s.text, s.messages, s.bot = nil, nil, nil, nil
+	if act == "home" or (act == "menuBack" and not s.menu.back) then
+		s.draft, s.text, s.messages, s.bot, s.shortcut = nil, nil, nil, nil, nil
 		call(s, cx, { op = "list" })
-	elseif act == "open" then
-		cx:open("omp-bots://launch/" .. s.list.bots[i].id)
+	elseif act == "open" or act == "sessions" or act == "colleagues" then
+		call(s, cx, { op = "menu", action = { page = if act == "open" then "resume" else act, agent = s.list.bots[i].id } })
+	elseif act == "spaces" then
+		call(s, cx, { op = "menu", action = { page = "spaces" } })
+	elseif act == "menuItem" or act == "menuBack" then
+		call(s, cx, { op = "menu", action = if i then s.menu.items[i].action else s.menu.back })
+	elseif act == "menuApply" then
+		local nextAction = table.clone(s.menu.input.action)
+		nextAction.value = s.text
+		call(s, cx, { op = "menu", action = nextAction })
 	elseif act == "bot" or act == "restore" then
 		s.bot, s.page = s.list.bots[i], act
 	elseif act == "confirm" then
@@ -230,14 +278,21 @@ end
 
 tern.block.define("manager", {
 	font = "sans", features = { "edit" },
-	init = function(cx)
+	init = function(cx, args, saved)
 		local s = { page = "home", list = { bots = {}, templates = {} } }
-		call(s, cx, { op = "list" })
+		if not saved and args and (args[1] == "resume" or args[1] == "newNow") and args[2] then
+			s.shortcut = true
+			call(s, cx, { op = "menu", action = { page = args[1], agent = args[2] } })
+		else
+			call(s, cx, { op = "list" })
+		end
 		return s
 	end,
+	save = function() return { initialized = true } end,
 	view = view,
 	event = function(s, ev, cx)
 		if s.busy then return end
+		s.window = ev.window
 		if ev.ev == "action" then action(s, ev.act, ev.value, cx)
 		elseif s.text and ev.id == "main.entry" then
 			if ev.ev == "focus" then cx:frame({ { "focus", ev.id } })
@@ -259,9 +314,10 @@ tern.block.define("manager", {
 		elseif name == "end" then s.cursor = select(2, offset(s.text))
 		elseif name == "backspace" then splice(s, back, pos, "")
 		elseif name == "delete" then splice(s, pos, nextPos, "")
-		elseif name == "escape" then action(s, if s.page == "field" then "cancelField" else "newBot", nil, cx)
+		elseif name == "escape" then action(s, if s.page == "menu" then "menuBack" elseif s.page == "field" then "cancelField" else "newBot", nil, cx)
 		elseif name == "enter" then
-			if key.ctrl or (s.page == "field" and s.draft.fields[s.index].kind == "text") then action(s, "apply", nil, cx)
+			if s.page == "menu" and (key.ctrl or not s.menu.input.multiline) then action(s, "menuApply", nil, cx)
+			elseif key.ctrl or (s.page == "field" and s.draft.fields[s.index].kind == "text") then action(s, "apply", nil, cx)
 			else splice(s, pos, pos, "\n") end
 		elseif key.text and key.text ~= "" and not key.ctrl and not key.meta then splice(s, pos, pos, key.text)
 		else return false end

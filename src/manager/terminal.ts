@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type { Menu, MenuAction } from "../sessions/types";
 import type { Draft, Field, Message, Mode } from "./protocol";
 import { request } from "./service";
 
@@ -98,10 +99,61 @@ async function review(ui: Panel, draft: Draft) {
 	}
 }
 
-/** Return an ID to launch after the caller releases the current terminal. */
-export async function manage(ui: Panel, args: string[]): Promise<string | undefined> {
+async function menuLoop(ui: Panel, action: MenuAction): Promise<Menu["launch"]> {
+	let current: Menu | undefined;
+	while (true) {
+		try {
+			current = (await request({ op: "menu", action })).menu!;
+		} catch (e) {
+			ui.note((e as Error).message);
+			if (!current) return;
+		}
+		const { title, detail, items, back, input, launch } = current;
+		if (launch) {
+			if (!launch.running) return launch;
+			ui.note(`${launch.agent} session ${launch.id} is already open${launch.pane ? " in Tern" : ""}${launch.ownerPid ? ` (PID ${launch.ownerPid})` : ""}.`);
+			return;
+		}
+		let next: MenuAction | undefined;
+		if (input) {
+			const value = await ui.edit(`${title}\n${input.label}`, input.value, !!input.multiline);
+			if (value !== undefined) next = { ...input.action, value };
+		} else {
+			// OMP's select returns the label, not an index. Identical titles must still target distinct IDs.
+			const seen = new Set(["Back"]);
+			const labels = items.map(entry => {
+				const label = [entry.label, entry.detail].filter(Boolean).join(" · ");
+				let unique = label;
+				for (let i = 2; seen.has(unique); i++) unique = `${label} (${i})`;
+				seen.add(unique);
+				return unique;
+			});
+			// A full excerpt may be taller than OMP's picker. Show the actions only
+			// on the last page so review cannot silently skip the end of the text.
+			const pages = detail?.match(/(?:[^\n]{1,60}\n?|\n){1,8}/gu) ?? [""];
+			let index = 0;
+			while (true) {
+				const more = index + 1 < pages.length;
+				const heading = pages.length > 1 ? `${title} · ${index + 1}/${pages.length}` : title;
+				const selected = await ui.pick([heading, pages[index]].filter(Boolean).join("\n"), more ? ["Continue reading", "Back"] : [...labels, "Back"]);
+				if (!selected || selected === "Back") {
+					if (index > 0) { index--; continue; }
+				} else if (more) { index++; continue; }
+				else next = items[labels.indexOf(selected)]?.action;
+				break;
+			}
+		}
+		if (!next && !back) return;
+		action = next ?? back!;
+	}
+}
+
+/** Release the current terminal before launching the selected session. */
+export async function manage(ui: Panel, args: string[]): Promise<Menu["launch"]> {
 	let [action, source] = args;
-	if (action && !["new", "edit", "duplicate", "template", "fromTemplate"].includes(action)) throw new Error("Usage: bots [new | edit ID | duplicate ID | template ID | fromTemplate ID]");
+	if (action === "spaces") return menuLoop(ui, { page: "spaces" });
+	if ((action === "sessions" || action === "colleagues") && source) return menuLoop(ui, { page: action, agent: source });
+	if (action && !["new", "edit", "duplicate", "template", "fromTemplate"].includes(action)) throw new Error("Usage: bots [sessions ID | colleagues ID | spaces | new | edit ID | duplicate ID | template ID | fromTemplate ID]");
 	while (true) {
 		if (action) {
 			const draft = action === "new" ? await create(ui) : (await request({ op: "draft", mode: action as Mode, source })).draft;
@@ -113,7 +165,8 @@ export async function manage(ui: Panel, args: string[]): Promise<string | undefi
 		const active = bots!.filter(b => !b.archived);
 		const archived = bots!.filter(b => b.archived);
 		const labels = active.map(b => `${b.name} · ${b.id}`);
-		const selection = await ui.pick("Bot Manager", ["New bot", ...labels, ...(archived.length ? ["Archived bots"] : []), "Close"]);
+		const selection = await ui.pick("Bot Manager", ["New bot", "Shared spaces", ...labels, ...(archived.length ? ["Archived bots"] : []), "Close"]);
+		if (selection === "Shared spaces") { await menuLoop(ui, { page: "spaces" }); continue; }
 		if (!selection || selection === "Close") return;
 		if (selection === "New bot") { action = "new"; continue; }
 		if (selection === "Archived bots") {
@@ -123,9 +176,14 @@ export async function manage(ui: Panel, args: string[]): Promise<string | undefi
 			continue;
 		}
 		source = active[labels.indexOf(selection)]!.id;
-		const choice = await ui.pick(selection, ["Launch / resume", "Edit settings", "Duplicate", "Save as template", "Archive", "Back"]);
-		if (choice === "Launch / resume") return source;
-		if (choice === "Archive" && await ui.confirm(`Archive ${selection}`, "Hides this bot without stopping it or deleting history.")) await request({ op: "archive", id: source, revision: revision! });
+		const choice = await ui.pick(selection, ["Launch / resume", "Sessions", "Colleagues", "Edit settings", "Duplicate", "Save as template", "Archive bot", "Back"]);
+		if (choice === "Colleagues") { await menuLoop(ui, { page: "colleagues", agent: source }); continue; }
+		if (choice === "Launch / resume" || choice === "Sessions") {
+			const launch = await menuLoop(ui, { page: choice === "Sessions" ? "sessions" : "resume", agent: source });
+			if (launch) return launch;
+			continue;
+		}
+		if (choice === "Archive bot" && await ui.confirm(`Archive ${selection}`, "Hides this bot without stopping it or deleting history.")) await request({ op: "archive", id: source, revision: revision! });
 		if (choice === "Edit settings") action = "edit";
 		if (choice === "Duplicate") action = "duplicate";
 		if (choice === "Save as template") action = "template";
@@ -134,18 +192,18 @@ export async function manage(ui: Panel, args: string[]): Promise<string | undefi
 
 export function registerBots(pi: ExtensionAPI) {
 	pi.registerCommand("bots", {
-		description: "Manage bots and settings · /bots new · /bots edit ID",
+		description: "Manage bots · /bots sessions ID · /bots colleagues ID · /bots spaces · /bots new · /bots edit ID",
 		handler: async (args, ctx) => {
 			const ui = ctx.ui;
 			try {
-				const id = await manage({
+				const launch = await manage({
 					pick: (title, options) => ui.select(title, options),
 					edit: (label, value, long) => long || value ? ui.editor(label, value) : ui.input(label),
 					confirm: (title, message) => ui.confirm(title, message),
 					note: text => ui.notify(text, "info"),
 				}, args.trim().split(/\s+/).filter(Boolean));
-				if (!id) return;
-				const command = ["omp-bots", "run", "--agent", id];
+				if (!launch) return;
+				const command = ["omp-bots", "run", "--agent", launch.agent, "--session", launch.id];
 				if (ui.openTerminal && (process.env.TMUX || process.env.ZELLIJ)) {
 					const pane = { placement: "pane" as const, cwd: ctx.cwd, command };
 					await ui.openTerminal(process.env.TMUX ? { ...pane, multiplexer: "tmux" } : { ...pane, multiplexer: "zellij" });
@@ -153,7 +211,7 @@ export function registerBots(pi: ExtensionAPI) {
 					const terminal = Bun.which("xdg-terminal-exec") ? ["xdg-terminal-exec", "--"] : Bun.which("konsole") ? ["konsole", "-e"] : undefined;
 					if (!terminal) return ui.notify(`Open a terminal and run: ${command.join(" ")}`, "info");
 					const env = { ...process.env };
-					for (const key of ["OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR", "OMP_BOTS_PROJECT", "OMP_BOTS_POINTER", "OMP_BOTS_AGENT"]) delete env[key];
+					for (const key of ["OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR", "OMP_BOTS_PROJECT", "OMP_BOTS_POINTER", "OMP_BOTS_AGENT", "OMP_BOTS_PANE", "OMP_BOTS_SESSION"]) delete env[key];
 					Bun.spawn([...terminal, ...command], { env, stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref();
 				}
 			} catch (e) { ui.notify((e as Error).message, "error"); }

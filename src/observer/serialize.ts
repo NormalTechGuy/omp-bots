@@ -41,7 +41,7 @@ function oneLine(text: string, max: number): string {
 	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
-function contentText(content: unknown): string {
+export function contentText(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	const parts: string[] = [];
@@ -96,6 +96,7 @@ function assistantLines(msg: AssistantMsg, time: string, id: string): string[] {
 /** Lines contributed by one entry (empty for entries the note-taker does not read). */
 function entryLines(entry: SessionEntryLike): string[] {
 	if (entry.type === "custom_message") {
+		if (entry.customType?.startsWith("omp-bots/")) return [];
 		const text = contentText(entry.content).trim();
 		if (!text) return [];
 		return [`[${clock(entryTime(entry))} ${entry.customType ?? "custom"}] ${oneLine(text, CUSTOM_CHARS)} #${entry.id}`];
@@ -117,6 +118,7 @@ function entryLines(entry: SessionEntryLike): string[] {
 			return [`  ↳ ${text || "(no output)"}`];
 		}
 		case "custom": {
+			if (msg.customType.startsWith("omp-bots/")) return [];
 			const text = contentText(msg.content).trim();
 			return text ? [`[${time} ${msg.customType}] ${oneLine(text, CUSTOM_CHARS)} #${entry.id}`] : [];
 		}

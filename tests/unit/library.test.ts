@@ -77,6 +77,32 @@ describe("ownerEdited", () => {
 		expect(other.ownerEdited("k.md")).toBe(false);
 	});
 
+	test("concurrent processes retain every log entry, memory title and ledger hash", async () => {
+		const source = `
+			import { Library } from "../../src/library/notes";
+			import { MemoryStore } from "../../src/memory/store";
+			const lib = new Library({ root: process.env.TEST_LIBRARY });
+			const memory = new MemoryStore(lib, { agentFolder: "PM", now: () => new Date("2026-12-11") });
+			memory.list();
+			for (let i = 0; i < 5; i++) {
+				const key = process.env.WRITER + i;
+				lib.append("log.md", key + "\\n");
+				memory.remember({ statement: key, title: "Same title", scope: "all", kind: "context", basis: "observed" });
+			}`;
+		const writers = ["a", "b", "c"];
+		const children = writers.map(writer => Bun.spawn([process.execPath, "-e", source], {
+			cwd: import.meta.dir,
+			env: { ...process.env, TEST_LIBRARY: root, WRITER: writer },
+			stderr: "inherit",
+		}));
+		expect(await Promise.all(children.map(child => child.exited))).toEqual([0, 0, 0]);
+		const keys = writers.flatMap(writer => Array.from({ length: 5 }, (_, i) => `${writer}${i}`));
+		expect(lib.read("log.md")?.body.trim().split("\n").sort()).toEqual(keys);
+		const files = lib.list("PM/Memory");
+		expect(files.map(file => lib.read(file)?.body.trim()).sort()).toEqual(keys);
+		for (const file of [...files, "log.md"]) expect(lib.ownerEdited(file)).toBe(false);
+	});
+
 	test("appending to an owner-edited note keeps it owner-edited", () => {
 		lib.write("log.md", null, "- ours");
 		fs.appendFileSync(path.join(root, "log.md"), "- owner line\n");

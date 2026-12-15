@@ -29,6 +29,7 @@ import {
 } from "../core/types";
 import { wikiTarget } from "../library/frontmatter";
 import { type Library, type NoteFile, normalizeRel, slugTitle } from "../library/notes";
+import { withLibraryWrite } from "../library/write-lock";
 
 /** A memory note as read, with what is needed to rewrite it safely. */
 interface Entry {
@@ -102,6 +103,7 @@ export class MemoryStore {
 	private readonly now: () => Date;
 	/** Ids and lower-cased titles from the last full scan plus those reserved since. */
 	private known: Known | undefined;
+	private lease?: symbol;
 
 	constructor(lib: Library, opts: { agentFolder: string; now?: () => Date }) {
 		const folder = normalizeRel(opts.agentFolder);
@@ -142,6 +144,15 @@ export class MemoryStore {
 	 * input or an unknown/unwritable superseded note, before writing anything.
 	 */
 	remember(input: RememberInput): MemoryNote {
+		return withLibraryWrite(this.lib.root, lease => {
+			// A different writer may have reserved a title since the previous batch.
+			if (this.lease !== lease) this.known = undefined;
+			this.lease = lease;
+			return this.create(input);
+		});
+	}
+
+	private create(input: RememberInput): MemoryNote {
 		const statement = typeof input.statement === "string" ? input.statement.trim() : "";
 		if (statement === "") throw new Error("memory statement is empty");
 		if (!oneOf(input.kind, MEMORY_KINDS)) throw new Error(`memory kind must be one of ${MEMORY_KINDS.join(", ")}; got ${String(input.kind)}`);
@@ -185,6 +196,10 @@ export class MemoryStore {
 		ref: string,
 		input: { statement: string; why?: string; basis?: MemoryBasis; sources?: string[]; kind?: MemoryKind },
 	): MemoryNote {
+		return this.lib.batch(() => this.correctLocked(ref, input));
+	}
+
+	private correctLocked(ref: string, input: Parameters<MemoryStore["correct"]>[1]): MemoryNote {
 		const old = this.require(ref);
 		const remember: RememberInput = {
 			statement: input.statement,
@@ -206,6 +221,10 @@ export class MemoryStore {
 	 * the body and every other field are kept as they are.
 	 */
 	setState(ref: string, state: MemoryState, reason?: string): MemoryNote {
+		return this.lib.batch(() => this.setStateLocked(ref, state, reason));
+	}
+
+	private setStateLocked(ref: string, state: MemoryState, reason?: string): MemoryNote {
 		if (!oneOf(state, MEMORY_STATES)) throw new Error(`memory state must be one of ${MEMORY_STATES.join(", ")}; got ${String(state)}`);
 		const entry = this.require(ref);
 		this.assertWritable(entry);
@@ -225,6 +244,10 @@ export class MemoryStore {
 	 * version wins). Returns the notes that changed, as written.
 	 */
 	validateSources(currentHash: (docRef: string) => string | null | undefined): MemoryNote[] {
+		return this.lib.batch(() => this.validateLocked(currentHash));
+	}
+
+	private validateLocked(currentHash: (docRef: string) => string | null | undefined): MemoryNote[] {
 		const changed: MemoryNote[] = [];
 		const stamp = isoSeconds(this.now());
 		for (const entry of this.scan().entries) {

@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type Fixture, makeFixture, launcher, REPO, LAUNCHER } from "./launcher-fixture";
 import type { Draft, Request, Result } from "../../src/manager/protocol";
+import type { Menu, MenuAction } from "../../src/sessions/types";
 import { allowedTools } from "../../src/manager/policy";
 
 let fx: Fixture;
@@ -126,6 +127,125 @@ test("new IDs cannot occupy manager storage or widget names", () => {
 		expect(() => api({ op: "save", draft: fill(draft, { name: "Test", id }) })).toThrow("non-reserved");
 	}
 	expect(fs.existsSync(fx.config)).toBe(false);
+});
+
+function menu(action: MenuAction) {
+	return api({ op: "menu", action }).menu!;
+}
+function choose(screen: Menu, label: string) {
+	const row = screen.items.find(x => x.label === label);
+	if (!row) throw new Error(`Missing ${label} on ${screen.title}: ${screen.items.map(x => x.label).join(", ")}`);
+	return menu(row.action);
+}
+function enter(screen: Menu, value: string) {
+	return menu({ ...screen.input!.action, value });
+}
+
+test("colleague settings keep independent exceptions and reject stale selections", () => {
+	create();
+	const cfg = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+	cfg.agents.editor = { name: "Editor", projects: { review: { path: fx.home } } };
+	fs.writeFileSync(fx.config, JSON.stringify(cfg));
+	const root = { page: "colleagues", agent: "writer" };
+	const bots = choose(menu(root), "Individual bots");
+	expect(choose(bots, "Add Editor · editor").items[0]?.label).toBe("Remove Editor · editor");
+	expect(() => choose(bots, "Add Editor · editor")).toThrow("Choices changed");
+	const projects = choose(menu(root), "Additional projects");
+	expect(choose(projects, "Add review").items[0]?.label).toBe("Remove review");
+	expect(menu({ ...root, agent: "editor" }).items.map(i => i.detail)).toEqual(["0 selected", "0 selected"]);
+	choose(choose(menu(root), "Individual bots"), "Remove Editor · editor");
+	expect(menu(root).items.map(i => i.detail)).toEqual(["1 selected", "0 selected"]);
+});
+
+test("both managers can address same-title projectless sessions, archive without deleting and resume the selected sibling", () => {
+	create();
+	const list = { page: "sessions", agent: "writer" };
+	const resume = { ...list, page: "resume" };
+	const first = enter(choose(choose(menu(list), "New session"), "Private"), "Draft").launch!;
+	const other = enter(choose(choose(menu(list), "New session"), "Unassigned"), "Draft").launch!;
+	expect(first.id).not.toBe(other.id);
+	expect(menu(resume).launch?.id).toBe(other.id);
+	const rows = menu(list).items.filter(x => x.label === "Draft");
+	expect(rows.find(row => row.action.id === other.id)?.detail).toContain("No project");
+	const chat = menu(rows.find(row => row.detail?.includes("private"))!.action);
+	expect(chat.items.some(x => x.label.includes("Share"))).toBe(false);
+	const renamed = enter(choose(chat, "Rename"), "Private edit");
+	expect(choose(renamed, "Open session").launch?.id).toBe(first.id);
+	expect(menu(resume).launch?.id).toBe(first.id);
+	const active = choose(choose(renamed, "Archive session"), "Confirm archive");
+	expect(active.items.some(x => x.action.id === first.id)).toBe(false);
+	expect(menu(resume).launch?.id).toBe(other.id);
+	const restored = choose(choose(choose(active, "Archived sessions"), "Private edit"), "Restore session");
+	expect(choose(choose(restored, "Private edit"), "Open session").launch?.id).toBe(first.id);
+});
+
+test("host-issued sharing actions preview ceilings, bind approvals to revisions and enforce revocation on stale menus", () => {
+	create();
+	const home = menu({ page: "spaces" });
+	expect(home.detail).toContain("_shared");
+	const space = enter(enter(choose(home, "New space"), "editorial"), "Editorial");
+	const members = choose(space, "Members");
+	const draft = choose(members, "writer");
+	expect(draft.detail).toContain("Read: Off · Contribute: Off");
+	const limited = choose(choose(draft, "Contribute: Off"), "Knowledge");
+	const override = choose(choose(limited, "Publishing: default"), "approval");
+	expect(override.detail).toContain("Approval:");
+	const saved = choose(override, "Add member");
+	expect(saved.items[0]?.detail).toContain("Contribute: Knowledge");
+	expect(() => choose(draft, "Add member")).toThrow("Permissions changed");
+	const list = { page: "sessions", agent: "writer" };
+	const chooser = choose(menu(list), "New session");
+	enter(choose(chooser, "Editorial"), "Editing");
+	const chat = choose(menu(list), "Editing");
+	expect(chat.items.some(x => x.label === "Select an excerpt")).toBe(false);
+	const share = choose(chat, "Set public topic");
+	expect(() => enter(share, "TOKEN=secret")).toThrow();
+	const preview = enter(share, "Chapter one");
+	expect(preview.detail).toContain("Chapter one");
+	choose(preview, "Submit for approval");
+	const old = choose(choose(space, "Review shared items"), "pending · activity");
+	expect(old.detail).toContain("Chapter one");
+	choose(enter(share, "Chapter two"), "Submit for approval");
+	expect(() => choose(old, "Approve")).toThrow();
+	const feed = choose(space, "Review shared items");
+	const approved = choose(choose(feed, "pending · activity"), "Approve");
+	const publication = choose(approved, "published · activity");
+	expect(publication.detail).toContain("Chapter two");
+	expect(publication.detail).toContain("Source: topic");
+	expect(choose(publication, "Retract").items[0]?.label).toBe("retracted · activity");
+	const finding = enter(choose(chat, "Share a finding"), "Keep the introduction.");
+	choose(finding, "Submit for approval");
+	const proposal = choose(choose(space, "Review shared items"), "pending · finding");
+	const published = choose(choose(proposal, "Approve"), "published · finding");
+	const edit = enter(choose(published, "Edit finding"), "Shorten the introduction.");
+	const changed = choose(edit, "Submit for approval");
+	expect(changed.items.some(x => x.label === "published · finding")).toBe(false);
+	const pending = choose(changed, "pending · finding");
+	expect(pending.detail).toContain("Shorten the introduction.");
+	expect(choose(pending, "Reject").items.some(x => x.label === "rejected · finding")).toBe(true);
+	choose(choose(choose(saved, "writer"), "Remove member…"), "Remove member");
+	expect(() => choose(finding, "Submit for approval")).toThrow();
+	expect(() => enter(choose(chooser, "Editorial"), "Stale")).toThrow();
+});
+
+test("project selection binds new sessions to a valid workspace and resumes independently", () => {
+	create();
+	const config = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+	config.agents.writer.projects = { alpha: { path: fx.projects.alpha }, beta: { path: fx.projects.beta } };
+	config.agents.writer.defaultProject = "alpha";
+	fs.writeFileSync(fx.config, JSON.stringify(config));
+	const projects = choose(menu({ page: "sessions", agent: "writer" }), "New session");
+	const alpha = enter(choose(choose(projects, "alpha"), "Unassigned"), "First").launch!;
+	const beta = enter(choose(choose(projects, "beta"), "Unassigned"), "Second").launch!;
+	expect(alpha.id).not.toBe(beta.id);
+	const list = menu({ page: "sessions", agent: "writer" });
+	expect(choose(list, "Second").detail).toContain("beta");
+	expect(choose(list, "First").detail).toContain("alpha");
+	expect(() => menu({ page: "create", agent: "writer", project: "deleted", scope: "", value: "New" })).toThrow("configured project");
+	expect(run(["use", "beta", "--agent", "writer"]).status).toBe(0);
+	expect(menu({ page: "resume", agent: "writer" }).launch?.id).toBe(beta.id);
+	expect(run(["use", "alpha", "--agent", "writer"]).status).toBe(0);
+	expect(menu({ page: "resume", agent: "writer" }).launch?.id).toBe(alpha.id);
 });
 
 test("restricted tool surfaces do not silently grant execution or delegation", () => {
