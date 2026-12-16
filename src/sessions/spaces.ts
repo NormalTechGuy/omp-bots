@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseSessionLine } from "../brain/adapters";
@@ -27,6 +27,15 @@ CREATE TABLE IF NOT EXISTS items (
  UNIQUE(space,agent,sessionId,kind,source)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS by_space ON items(space,status,at);
+CREATE TABLE IF NOT EXISTS finding_history (
+ id TEXT PRIMARY KEY, space TEXT NOT NULL, agent TEXT NOT NULL, sessionId TEXT NOT NULL,
+ source TEXT NOT NULL, revision TEXT NOT NULL, at TEXT NOT NULL, status TEXT NOT NULL, text TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS by_finding ON finding_history(space,agent,sessionId,source);
+CREATE TABLE IF NOT EXISTS finding_retries (
+ space TEXT NOT NULL, agent TEXT NOT NULL, sessionId TEXT NOT NULL, source TEXT NOT NULL, digest TEXT NOT NULL,
+ PRIMARY KEY(space,agent,sessionId,source)
+) STRICT;
 CREATE TABLE IF NOT EXISTS discovery (
  agent TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('bot','project')), target TEXT NOT NULL,
  PRIMARY KEY(agent,kind,target)
@@ -40,8 +49,8 @@ function store<T>(write: boolean, fn: (db: Database) => T): T {
 	const db = new Database(file, { strict: true });
 	try {
 		db.run("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON");
-		if ((db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0) < 2) {
-			db.transaction(() => db.run(`${schema} PRAGMA user_version=2`)).immediate();
+		if ((db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0) < 3) {
+			db.transaction(() => db.run(`${schema} PRAGMA user_version=3`)).immediate();
 		}
 		const tx = db.transaction(() => fn(db));
 		return write ? tx.immediate() : tx();
@@ -107,6 +116,13 @@ export function publications(space: string): Publication[] {
 	return store(false, db => db.query<Publication, [string]>("SELECT * FROM items WHERE space=? ORDER BY at DESC,rowid DESC").all(space));
 }
 
+/** Superseded text is only available to the owner's manager, never to search or recall. */
+export function findingHistory(item: Publication) {
+	return store(false, db => db.query<Pick<Publication, "at" | "text" | "status">, [string, string, string, string]>(
+		`SELECT at,text,status FROM finding_history WHERE space=? AND agent=? AND sessionId=? AND source=? ORDER BY rowid DESC`,
+	).all(item.space, item.agent, item.sessionId, item.source));
+}
+
 function bound(chat: Chat): Chat | undefined {
 	if (!chat.scope || chat.scope === "private") return;
 	const actual = session(chat.agent, chat.id);
@@ -117,16 +133,17 @@ function enabled(config: BotsConfig | undefined, agent: string): config is BotsC
 	return !!config && Object.hasOwn(config.agents, agent) && !config.agents[agent]?.archived;
 }
 
-export function visible(chat: Chat): Publication[] {
+export function visible(chat: Chat, peersOnly = false): Publication[] {
 	if (!bound(chat)) return [];
 	const config = loadConfig();
 	if (!enabled(config, chat.agent)) return [];
 	return store(false, db => {
-		const rows = db.query<Publication, [string, string]>(`SELECT i.* FROM items i
+		const rows = db.query<Publication, [string, string, number]>(`SELECT i.* FROM items i
 			JOIN spaces s ON s.id=i.space
 			JOIN members writer ON writer.space=i.space AND writer.agent=i.agent AND writer.contribute>=i.level
 			JOIN members reader ON reader.space=i.space AND reader.agent=? AND reader.read>=i.level
-			WHERE i.space=? AND i.agent<>reader.agent AND i.status='published' ORDER BY i.at DESC,i.rowid DESC`).all(chat.agent, chat.scope);
+			WHERE i.space=? AND (?=0 OR i.agent<>reader.agent) AND i.status='published'
+			ORDER BY i.at DESC,i.rowid DESC`).all(chat.agent, chat.scope, Number(peersOnly));
 		const sources = new Map<string, Chat | undefined>();
 		return rows.filter(item => {
 			const key = `${item.agent}/${item.sessionId}`;
@@ -144,7 +161,13 @@ function activityText(topic?: string) {
 const levels = { activity: 1, finding: 2, summary: 2, excerpt: 3 } as const;
 const sourceId = /^[a-zA-Z0-9._:-]{1,128}$/;
 // Withhold whole candidates, never turn a redacted paraphrase into an 'original'.
-const sensitive = /\b(?:password|passwd|secret|credentials?|authorization|bearer|api[ _-]?key|private[ _-]?key|access[ _-]?token|system prompt|hidden prompt|private memory|SOUL\.md|MEMORY\.md)\b|\b[A-Z_][A-Z0-9_]*\s*=|\b(?:token|key|pwd)\s*[:=]|:\/\/[^\s/]+:[^\s/]+@|<\/?(?:system|developer|tool|thinking|context|environment|internal|omp-bots)\b|\$\$SEC\d+\$\$|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/i;
+const sensitive = /\b(?:password|passwd|secret|credentials?|authorization|bearer|api[ _-]?key|private[ _-]?key|access[ _-]?token|system prompt|hidden prompt|private memory|SOUL\.md|MEMORY\.md)\b|\b(?:token|key|pwd)\s*[:=]|:\/\/[^\s/]+:[^\s/]+@|<\/?(?:system|developer|tool|thinking|context|environment|internal|omp-bots)\b|\$\$SEC\d+\$\$|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/i;
+// Exempt only complete numeric terms, not arbitrary assignments or numeric prefixes.
+// All other checks still inspect the original, unmodified text.
+const statistic = /\b(?:[a-z]|mean|median|sd|se|df|ci|rmse|mae|auc)\s*=\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?%?(?=$|\s|[,;:)\]]|\.(?:\s|$))/gi;
+function hasAssignment(text: string) {
+	return text.includes("=") && /\b[a-z_][a-z0-9_]*\s*=/i.test(text.replace(statistic, " "));
+}
 function eligibility(agent: string) {
 	const config = loadConfig();
 	if (!enabled(config, agent)) return () => false;
@@ -159,7 +182,7 @@ function eligibility(agent: string) {
 			if (fragment.length >= 8) withheld.push(fragment);
 		}
 	}
-	return (text: string) => text.length <= 4096 && !!text.trim() && !sensitive.test(text) &&
+	return (text: string) => text.length <= 4096 && !!text.trim() && !sensitive.test(text) && !hasAssignment(text) &&
 		redactSecrets(text) === text && !withheld.some(value => text.includes(value));
 }
 
@@ -230,7 +253,7 @@ function checkOriginal(chat: Chat, source: string, text: string): void {
 	if (!originalMessages(chat).some(e => e.id === source && e.text === text)) throw new Error("Original excerpt unavailable or changed");
 }
 
-export function publish(chat: Chat, kind: Publication["kind"], text: string, source: string): void {
+export function publish(chat: Chat, kind: Publication["kind"], text: string, source: string, edit?: { id: string; revision: string }): void {
 	const current = bound(chat);
 	const owner = kind === "finding" || kind === "excerpt" || (kind === "activity" && source === "topic");
 	if (!current || current.archived || !sourceId.test(source) || !Object.hasOwn(levels, kind)) {
@@ -261,6 +284,31 @@ export function publish(chat: Chat, kind: Publication["kind"], text: string, sou
 		const { scope, agent, id } = current;
 		const previous = db.query<Publication, [string, string, string, string, string]>(`SELECT * FROM items WHERE
 			space=? AND agent=? AND sessionId=? AND kind=? AND (kind='activity' OR source=?)`).get(scope, agent, id, kind, source);
+		if (kind === "finding") {
+			// Check again under the write lock: the preview can race another edit or a retraction.
+			if (edit && (!previous || previous.id !== edit.id || previous.revision !== edit.revision ||
+				(previous.status !== "pending" && previous.status !== "published"))) {
+				throw new Error("Finding changed. Reopen shared items.");
+			}
+			if (previous?.text === text) return;
+			if (previous && !edit) throw new Error("Source already used. Choose Edit finding to correct it.");
+			// A second preview has a different source. Its retry must not revive a corrected or retracted finding.
+			const retry = db.query<{ digest: string }, [string, string, string, string]>(`SELECT digest FROM finding_retries
+				WHERE space=? AND agent=? AND sessionId=? AND source=?`).get(scope, agent, id, source);
+			if (retry) {
+				if (retry.digest !== createHash("sha256").update(text).digest("hex")) throw new Error("Source already used. Choose Edit finding to correct it.");
+				return;
+			}
+			const duplicate = db.query(`SELECT 1 FROM items WHERE space=? AND agent=? AND sessionId=?
+				AND kind='finding' AND status IN ('pending','published') AND text=? LIMIT 1`).get(scope, agent, id, text);
+			if (duplicate) {
+				if (edit) throw new Error("That finding already exists. Retract the redundant item instead.");
+				db.run("INSERT INTO finding_retries VALUES (?,?,?,?,?)", [scope, agent, id, source, createHash("sha256").update(text).digest("hex")]);
+				return;
+			}
+			if (previous) db.run(`INSERT INTO finding_history SELECT id,space,agent,sessionId,source,revision,at,status,text
+				FROM items WHERE id=?`, [previous.id]);
+		}
 		const at = new Date().toISOString();
 		if (previous?.text === text) {
 			if (kind === "activity" && previous.at < current.activityAt &&

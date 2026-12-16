@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { loadConfig } from "../core/config";
 import { projectRoot } from "../sessions/colleagues";
 import { createChat, resumeChat, selectChat, selectedProject, session, sessions, updateChat } from "../sessions/registry";
-import { createSpace, decide, discovery, excerpts, publications, publish, setDiscovery, setMember, setMode, spaces, validateTopic } from "../sessions/spaces";
+import { createSpace, decide, discovery, excerpts, findingHistory, publications, publish, setDiscovery, setMember, setMode, spaces, validateTopic } from "../sessions/spaces";
 import type { Chat, Level, Member, Menu, MenuAction, Mode, Space } from "../sessions/types";
 
 const levels = ["Off", "Awareness", "Knowledge", "Deep recall"];
@@ -142,7 +142,9 @@ function spaceMenu(a: MenuAction): Menu {
 			if (p.kind === "finding" && (p.status === "pending" || p.status === "published")) {
 				items.push(item("Edit finding", { page: "share", kind: "finding", agent: p.agent, id: p.sessionId, edit: p.id, previous: p.revision }));
 			}
-			return { title: `${p.status} · ${p.kind} · ${levels[p.level]}`, back: feed, detail: `${p.agent} · ${when(p.at)}\nSession: ${p.sessionId}\nSource: ${clean(p.source)}\n\n${clean(p.text)}`, items };
+			const history = p.kind === "finding" ? findingHistory(p).map(old =>
+				`\n\nSuperseded · ${old.status} · ${when(old.at)}\n${clean(old.text)}`).join("") : "";
+			return { title: `${p.status} · ${p.kind} · ${levels[p.level]}`, back: feed, detail: `${p.agent} · ${when(p.at)}\nSession: ${p.sessionId}\nSource: ${clean(p.source)}\n\n${clean(p.text)}${history}`, items };
 		}
 		default: throw new Error("Unknown space action.");
 	}
@@ -180,7 +182,8 @@ function sharing(a: MenuAction, chat: Chat, back: MenuAction): Menu {
 	if (required === 1) validateTopic(agent, text);
 	if (page === "publish") {
 		if (required === 1) updateChat(agent, id, { topic: text });
-		publish(required === 1 ? { ...chat, topic: text } : chat, required === 1 ? "activity" : required === 2 ? "finding" : "excerpt", text, source);
+		publish(required === 1 ? { ...chat, topic: text } : chat, required === 1 ? "activity" : required === 2 ? "finding" : "excerpt", text, source,
+			action.edit ? { id: action.edit, revision: action.previous! } : undefined);
 		return prior ? spaceMenu({ page: "publications", space: scope }) : chatPage(back);
 	}
 	const held = (m.mode ?? s.mode) === "approval";

@@ -21,6 +21,7 @@ export const searchParams = (z: Z) =>
 		sessionId: z.string().optional().describe("Limit to this conversation ID from the directory"),
 		project: z.string().optional().describe("Limit to this project ID, or an empty string for projectless chats"),
 		space: z.string().optional().describe("Search publications in the current named space only"),
+		peersOnly: z.boolean().optional().describe("Exclude this bot's own publications from shared results (default: include all authorized publications)"),
 		offset: z.number().int().min(0).optional().describe("Skip this many directory or shared results when listing"),
 		includeHistory: z.boolean().optional().describe("Also return superseded, withdrawn and candidate memories"),
 		limit: z.number().int().min(1).max(30).optional(),
@@ -31,6 +32,7 @@ export interface SearchParams {
 	sessionId?: string;
 	project?: string;
 	space?: string;
+	peersOnly?: boolean;
 	offset?: number;
 	includeHistory?: boolean;
 	limit?: number;

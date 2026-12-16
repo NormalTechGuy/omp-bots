@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -100,14 +101,14 @@ test("approval binds the exact revision; rejection and revocation invalidate que
 	expect(publications("one").map(p => p.status)).toEqual(["pending"]);
 	publish(writer, "finding", "Proposal", "fact");
 	const old = publications("one")[0]!;
-	publish(writer, "finding", "Final decision", "fact");
+	publish(writer, "finding", "Final decision", "fact", old);
 	const current = publications("one")[0]!;
 	expect(visible(reader)).toEqual([]);
 	expect(() => decide(old.id, "approve", old.revision)).toThrow();
 	expect(() => decide(current.id, "approve", old.revision)).toThrow();
 	decide(current.id, "approve", current.revision);
 	expect(visible(reader).map(p => p.text)).toEqual(["Final decision"]);
-	publish(writer, "finding", "Changed again", "fact");
+	publish(writer, "finding", "Changed again", "fact", current);
 	expect(visible(reader)).toEqual([]);
 	const edit = publications("one")[0]!;
 	decide(edit.id, "reject", edit.revision);
@@ -118,6 +119,60 @@ test("approval binds the exact revision; rejection and revocation invalidate que
 	setMember("one", "alpha", { read: 0, contribute: 3 });
 	expect(() => decide(pending.id, "approve", pending.revision)).toThrow();
 	expect(visible(reader)).toEqual([]);
+});
+
+test("finding retries are scoped to the origin, and edits cannot overwrite a newer decision", () => {
+	publish(writer, "finding", "Blue cover", "first");
+	const first = publications("one")[0]!;
+	publish(writer, "finding", "Blue cover", "first");
+	publish(writer, "finding", "Blue cover", "another");
+	expect(visible(reader)).toEqual([first]);
+	expect(() => publish(writer, "finding", "Orange cover", "first")).toThrow("Edit finding");
+	const second = createChat("alpha", "", "Independent", "one");
+	publish(second, "finding", "Blue cover", "first");
+	expect(visible(reader).map(p => p.sessionId).sort()).toEqual([writer.id, second.id].sort());
+	publish(writer, "finding", "Green cover", "other");
+	expect(() => publish(writer, "finding", "Green cover", "first", first)).toThrow("already exists");
+	publish(writer, "finding", "Orange cover", "first", first);
+	publish(writer, "finding", "Blue cover", "another");
+	expect(() => publish(writer, "finding", "Different", "another")).toThrow("Edit finding");
+	expect(() => publish(writer, "finding", "Stale", "first", first)).toThrow("changed");
+	const current = visible(reader).find(p => p.text === "Orange cover")!;
+	decide(current.id, "retract", current.revision);
+	expect(() => publish(writer, "finding", "Stale", "first", current)).toThrow("changed");
+	publish(writer, "finding", "Orange cover", "first");
+	expect(visible(reader).map(p => p.text).sort()).toEqual(["Blue cover", "Green cover"]);
+});
+
+test("simultaneous independent previews publish one finding", async () => {
+	const workers = Array.from({ length: 6 }, (_, i) => Bun.spawn([process.execPath, "-e", `
+		import { publish } from "./src/sessions/spaces";
+		publish(${JSON.stringify(writer)}, "finding", "Replication n=1000", "preview-${i}");
+	`], { env: process.env, stdout: "ignore", stderr: "inherit" }));
+	expect(await Promise.all(workers.map(w => w.exited))).toEqual([0, 0, 0, 0, 0, 0]);
+	expect(visible(reader).map(p => p.text)).toEqual(["Replication n=1000"]);
+});
+
+test("existing space catalogs keep their approvals and support corrections after upgrade", () => {
+	publish(writer, "finding", "First", "paper");
+	const first = visible(reader)[0]!;
+	const db = new Database(path.join(root, "spaces.sqlite"));
+	try { db.run("DROP TABLE finding_history; DROP TABLE finding_retries; PRAGMA user_version=2"); } finally { db.close(); }
+	expect(visible(reader)).toEqual([first]);
+	publish(writer, "finding", "Revised", "paper", first);
+	expect(visible(reader).map(p => p.text)).toEqual(["Revised"]);
+});
+
+test("statistical prose stays intact while mixed assignments and private material stay withheld", () => {
+	const text = "Trial (n=1000, p = .05), mean=-2.4e-3; SD=0.4 and r=+0.9.";
+	validateTopic("alpha", text);
+	publish(writer, "finding", text, "analysis");
+	expect(visible(reader)[0]?.text).toBe(text);
+	for (const unsafe of ["n=1000abc", "n=1000.extra", "TOKEN=1234", "db_password=1000", "OTHER_VAR=42", "code=123", "n=1000 and orchid-fixture", "p=.05 and key: 123", "n=1000; x=private"]) {
+		expect(() => publish(writer, "finding", unsafe, "blocked")).toThrow("Withheld");
+		expect(() => validateTopic("alpha", unsafe)).toThrow();
+	}
+	expect(publications("one").map(p => p.text)).toEqual([text]);
 });
 
 test("sensitive or multiline labels are refused before changing a public topic", () => {

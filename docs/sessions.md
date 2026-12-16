@@ -19,7 +19,7 @@ For example, select **Aster → Sessions → New session → Private**, then ent
 - **Unassigned** chats see the same bot's other unassigned conversations across projects.
 - **Private** keeps the session's title, notes and transcript out of other chats' context.
 - A **named space** limits the session to the same bot's chats in that space and permitted
-  publications from other members. Start a new session to change scope. Forks keep their
+  publications in that space, including the bot's own in explicit searches. Start a new session to change scope. Forks keep their
   scope. The bot's baseline identity and owner preferences still apply.
 
 Other conversations appear as a short directory, not a transcript dump. It includes recent

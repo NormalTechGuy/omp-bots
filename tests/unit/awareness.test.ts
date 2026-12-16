@@ -78,6 +78,41 @@ test("same bot in two spaces cannot bridge facts; direct references and actual c
 	expect(resolveContextRef(reader, `share:${last.id}`)).toContain("indigo");
 });
 
+test("explicit shared search and recall include authorized self publications; automatic and peer-only views do not", () => {
+	createSpace("studio", "Studio", "approval");
+	for (const agent of ["writer", "editor"]) setMember("studio", agent, { read: 2, contribute: 2 });
+	const writer = createChat("writer", "", "Analysis", "studio");
+	const sibling = createChat("writer", "", "Review", "studio");
+	const peer = createChat("editor", "", "Independent", "studio");
+	const query = { query: "", sources: ["shared" as const] };
+	publish(writer, "finding", "Cobalt", "mine");
+	const own = publications("studio")[0]!;
+	const ref = `share:${own.id}`;
+	expect(directory(writer, query)).toBe("");
+	expect(resolveContextRef(writer, ref)).toBeUndefined();
+	decide(own.id, "approve", own.revision);
+	publish(peer, "finding", "Ochre", "theirs");
+	const other = publications("studio").find(p => p.agent === "editor")!;
+	decide(other.id, "approve", other.revision);
+	for (const chat of [writer, sibling]) {
+		expect(directory(chat, query)).toContain("Cobalt");
+		expect(directory(chat, query)).toContain("Ochre");
+		expect(resolveContextRef(chat, ref)).toContain("Cobalt");
+		expect(directory(chat, { ...query, peersOnly: true })).not.toContain("Cobalt");
+		expect(directory(chat, { ...query, peersOnly: true })).toContain("Ochre");
+		expect(directory(chat, query, true)).not.toContain("Cobalt");
+		expect(directory(chat, { ...query, space: "elsewhere" })).toBe("");
+		expect(directory(chat, { ...query, sessionId: writer.id })).not.toContain("Ochre");
+	}
+	setMember("studio", "writer", { read: 1, contribute: 2 });
+	expect(directory(writer, query)).toBe("");
+	expect(resolveContextRef(writer, ref)).toBeUndefined();
+	setMember("studio", "writer", { read: 2, contribute: 2 });
+	decide(own.id, "retract", own.revision);
+	expect(resolveContextRef(writer, ref)).toBeUndefined();
+	expect(directory(writer, query)).not.toContain("Cobalt");
+});
+
 test("live colleague addresses are directional, scoped and distinct from knowledge access", async () => {
 	const config = loadConfig()!;
 	config.agents.editor!.projects = { book: { path: fx.home }, alt: { path: fx.root } };
