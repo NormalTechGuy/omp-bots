@@ -319,8 +319,8 @@ for _, a in AGENTS do
 		id = "switch-" .. a.id,
 		title = a.name .. ": switch project…",
 		icon = "folder",
-		available = function(_cx)
-			return #a.projects > 1
+		available = function(cx)
+			return #a.projects > 1 and can_run_processes() and is_local(cx)
 		end,
 		run = function(cx)
 			switch_project(cx, a)
@@ -334,23 +334,20 @@ for _, a in AGENTS do
 		render = function(_pane)
 			local s = state[a.id] or { status = "off", project = nil }
 			local look = STATUS_TEXT[s.status] or STATUS_TEXT.off
+			local actions = { { id = "open", label = "Open" }, { id = "new", label = "New conversation" } }
+			local card = { { label = a.name, text = look.text } }
+			if #a.projects > 0 then
+				table.insert(card, { label = "Project", text = s.project or "Chosen on the host" })
+				if s.project and #a.projects > 1 and can_run_processes() then
+					table.insert(actions, { id = "switch", label = "Switch project" })
+				end
+			end
+			table.insert(card, { id = "actions", text = "", actions = actions })
 			return {
 				text = a.name .. look.mark,
 				tone = look.tone,
 				command = "plugin.omp-bots.open-" .. a.id,
-				card = {
-					{ label = a.name, text = look.text },
-					{ label = "Project", text = s.project or "chosen on the host" },
-					{
-						id = "actions",
-						text = "",
-						actions = {
-							{ id = "open", label = "Open" },
-							{ id = "new", label = "New conversation" },
-							{ id = "switch", label = "Switch project" },
-						},
-					},
-				},
+				card = card,
 			}
 		end,
 	})

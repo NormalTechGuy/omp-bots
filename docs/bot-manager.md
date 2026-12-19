@@ -26,7 +26,9 @@ Try the [Aster tutorial](getting-started.md) for every prompt. The shell uses nu
 
 To see **Bot Manager** in the New Block chooser, select **Settings → General → Tabs and splits → Ask every time**. On desktop you can also use **Edit widgets…** to add **Bots** or a specific bot. Placement and keybindings are yours to choose.
 
-Choose **New bot** to start a draft or the gear beside a bot to edit it. Pick a section in the sidebar, or use the section picker in a narrow pane. Tab and Shift+Tab move between sections. Escape goes back. **More** on an existing bot offers Duplicate, Save as template and Archive.
+Choose **New bot** to start a draft or **Settings** (the gear) beside a bot to edit it. The manager suggests an available ID, including for copies and templates. Change it before the first save if needed. Pick a section in the sidebar, or use the section picker in a narrow pane. Click an editable row or its **Edit** button. Tab and Shift+Tab move between sections. Escape goes back.
+
+On an existing bot, **Done** closes unchanged settings. **More** offers Duplicate, Save as template and Archive. Once you make changes, **Review save** and **Cancel** take their place. You can also browse models for individual worker roles and the note-taker.
 
 In **Memory and context**, open **Search and recall**, **Note-taker** or **Context engine** to see each setting and its default. Use the reset arrow to remove an override. **Profile default** means OMP chooses the value from the bot’s profile. **Review save** shows individual changes before you confirm. Private SOUL text and environment values stay hidden in the review.
 

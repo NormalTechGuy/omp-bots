@@ -80,22 +80,24 @@ local function preferences(form, page, values, defaults, commit)
 		if type(default) == "boolean" then
 			row.on = not not value
 		elseif type(default) == "number" then
-			row.value, row.unit = tostring(value), hint
+			row.value, row.summary = tostring(value), display(value, hint)
 			row.hint = if max then "Range: " .. min .. " to " .. max .. " " .. hint else "Enter a value in " .. hint .. "."
 		else
 			row.value = value or ""
+			row.browse = key == "model"
 			if key == "embedModel" and value == false then row.summary = "Keyword and link search only" end
 		end
 		row.apply = function(input)
 			local nextValue = input
 			if type(input) == "string" then
 				input = trim(input)
+				if input == row.value then return end
 				if input == "" then
 					nextValue = if key == "embedModel" then false else nil
 				elseif type(default) == "number" then
 					local n = tonumber(input)
 					if not n or n ~= n or n == math.huge or n < (min or 0) or (max and n > max) or (key == "charsPerToken" and n == 0) then
-						return if max then row.hint else "Enter a valid " .. (if key == "charsPerToken" then "positive" else "non-negative") .. " number."
+						return if max then "Enter a number from " .. min .. " to " .. max .. "." else "Enter a " .. (if key == "charsPerToken" then "positive" else "non-negative") .. " number."
 					end
 					if max and key ~= "idleMinutes" and n % 1 ~= 0 then return "Enter a whole number." end
 					nextValue = n
@@ -133,8 +135,33 @@ local function store(f, data)
 	f.value = if next(data) == nil then "" else tern.json.encode(data)
 end
 
-function settings.new(draft)
-	local form = { draft = draft, groups = {}, fields = {}, data = {}, initial = {}, originals = {}, existing = {} }
+local reserved = { default = true, backups = true, ["bot-manager-panel"] = true, con = true, prn = true, aux = true, nul = true }
+local function unavailable(form, id)
+	return form.taken[id] or reserved[id] or id:match("^com%d$") or id:match("^lpt%d$")
+end
+
+local function suggest(form, name)
+	local base = name:lower():gsub("[^a-z0-9]+", "-"):gsub("^[^a-z]+", ""):sub(1, 64):gsub("%-+$", "")
+	if base == "" then return "" end
+	local id, n = base, 2
+	while unavailable(form, id) do
+		local suffix = "-" .. n
+		id = base:sub(1, 64 - #suffix) .. suffix
+		n += 1
+	end
+	return id
+end
+
+local function idError(form, id)
+	if #id > 64 or not id:match("^[a-z][a-z0-9%-]*$") then
+		return "Start with a lowercase letter. Use lowercase letters, digits or hyphens (64 max)."
+	end
+	if form.taken[id] then return "That ID is already in use. Choose another." end
+	if unavailable(form, id) then return "That ID is reserved. Choose another." end
+end
+
+function settings.new(draft, list)
+	local form = { draft = draft, groups = {}, fields = {}, data = {}, initial = {}, originals = {}, existing = {}, taken = {} }
 	local last
 	for _, f in draft.fields do
 		if last ~= f.group then
@@ -148,7 +175,28 @@ function settings.new(draft)
 		form.fields[f.key], form.initial[f.key] = f, f.value
 		if f.key == "env" then for _, key in f.existingKeys do form.existing[key] = true end end
 	end
+	local id = form.fields.id
+	if not id.readonly then
+		for _, item in (if draft.mode == "template" then list.templates else list.bots) do form.taken[item.id] = true end
+		form.autoId = id.value == ""
+		if id.value == "" or unavailable(form, id.value) then
+			id.value = suggest(form, if id.value == "" then form.fields.name.value else id.value)
+			form.initial.id = id.value
+		end
+	end
 	return form
+end
+
+function settings.problem(form)
+	local f = form.fields
+	if trim(f.name.value) == "" then return "Identity", "Enter a " .. f.name.label:lower() .. " before saving." end
+	if not f.id.readonly then
+		local err = idError(form, f.id.value)
+		if err then return "Identity", f.id.label .. ": " .. err end
+	end
+	if f.preset.value == "custom" and not f.tools.value:match("[^,%s]") then
+		return "Permissions", "Choose at least one custom tool or use Conversation."
+	end
 end
 
 local projectFields = {
@@ -318,13 +366,18 @@ function settings.entry(form, section, name)
 				if data[id] ~= nil or (section == "env" and form.existing[id]) then return "That name already exists. Edit its row instead." end
 				if section == "projects" and not id:match("^[%w][%w._%-]*$") then return "Start with a letter or number. Use only letters, numbers, dots, hyphens and underscores." end
 				if section == "env" and not id:match("^[%a_][%w_]*$") then return "Use letters, numbers and underscores. Start with a letter or underscore." end
+				if section == "env" and (id:match("^OMP_BOTS_") or id:match("^PI_") or id == "OMP_PROFILE" or id == "HOME" or id == "BUN_BE_BUN") then
+					return "That variable is reserved. Choose another name."
+				end
 				return nil, id
 			end }
 	end
 	if section == "projects" then return projectRows(form, name)[1] end
 	local env = section == "env"
-	return { label = name, value = if env then "" else data[name] or "", secret = env,
-		hint = if env then "Enter a replacement value. Existing values stay hidden. Cancel to leave unchanged." else "Enter a provider/model for this worker role.",
+	return { label = name, value = if env then "" else data[name] or "", secret = env, browse = not env,
+		hint = if not env then "Choose a model or enter a provider/model for this worker role."
+			elseif form.existing[name] or data[name] ~= nil then "Enter a replacement value. Cancel to keep the hidden value."
+			else "Enter the value for this variable.",
 		apply = function(input)
 			if not env and trim(input) == "" then return "Enter a model ID." end
 			data[name] = if env then input else trim(input)
@@ -374,11 +427,26 @@ function settings.rows(form)
 				table.insert(ids, 1, "")
 				row.options = ids
 			end
-			if key == "linkModels" then row.on, row.summary = value == "on", "Shares custom providers and their credentials. Trusted bots only." end
+			if key == "model" then row.browse = true end
+			if key == "linkModels" then
+				-- The shell uses a choice; Tern's switch sends a boolean, not an option index.
+				row.options, row.on, row.summary = nil, value == "on", "Shares custom providers and their credentials. Trusted bots only."
+			end
 			row.apply = function(input)
-				if key == "workers" and input ~= "" and (not input:match("^%d+$") or tonumber(input) < 1) then return "Enter a positive whole number or leave blank to inherit." end
+				if type(input) == "string" and not row.multiline then input = trim(input) end
+				if key == "name" then
+					if input == "" then return "Enter a " .. f.label:lower() .. "." end
+					if form.autoId then fields.id.value = suggest(form, input) end
+				elseif key == "id" then
+					local err = idError(form, input)
+					if err then return err end
+					form.autoId = false
+				elseif key == "cwd" and input ~= "" and not (input:match("^/") or input:match("^~/")) then
+					return "Use an absolute path or ~/folder on the host."
+				elseif key == "workers" and input ~= "" and (not input:match("^%d+$") or tonumber(input) < 1) then
+					return "Enter a positive whole number or leave blank to inherit."
+				end
 				f.value = if type(input) == "boolean" then (if input then "on" else "off") else input
-				if key == "name" and fields.id.value == "" then fields.id.value = input:lower():gsub("[^a-z0-9]+", "-"):gsub("^[^a-z]+", ""):gsub("%-+$", "") end
 			end
 		end
 		table.insert(rows, row)

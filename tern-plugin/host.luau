@@ -16,11 +16,10 @@ local function offset(text, target)
 	return #text + 1, n
 end
 
-local function edit(s, cx, text)
-	s.text = text
-	local _, cursor = offset(text)
-	s.cursor = cursor
-	cx:frame({ { "focus", "main.entry" } })
+local entryId = "main.wrap.page.entry"
+local function edit(s, text)
+	s.text, s.anchor, s.focusEntry = text, nil, true
+	s.cursor = select(2, offset(text))
 end
 
 local function splice(s, first, last, insert, cursor)
@@ -29,6 +28,8 @@ local function splice(s, first, last, insert, cursor)
 	local _, length = offset(insert)
 	s.text = s.text:sub(1, i - 1) .. insert .. s.text:sub(j)
 	s.cursor = cursor or start + length
+	s.anchor = nil
+	if i ~= j or insert ~= "" then s.error = nil end
 end
 
 local function call(s, cx, req)
@@ -45,6 +46,13 @@ local function call(s, cx, req)
 			s.error = result.error
 		elseif result.menu then
 			local menu = result.menu
+			-- A preview is not a commit. Back must return the exact input, including
+			-- the host-issued revision, so correcting a finding cannot bypass review.
+			if s.menu and s.menu.input and req.action.page == "preview" then
+				s.preview = { menu = s.menu, text = s.text }
+			else
+				s.preview = nil
+			end
 			s.text = nil
 			if menu.launch then
 				local target = menu.launch
@@ -56,45 +64,48 @@ local function call(s, cx, req)
 				end
 			else
 				s.menu, s.page = menu, "menu"
-				if menu.input then edit(s, cx, menu.input.value) end
+				if menu.input then edit(s, menu.input.value) end
 			end
 		elseif result.saved then
-			s.notice = "Saved " .. result.saved .. "."
+			local verb = if req.op == "archive" then "Archived " elseif req.op == "restore" then "Restored "
+				elseif req.draft.mode == "template" then "Saved template " elseif req.draft.mode == "edit" then "Updated " else "Created "
+			s.notice = verb .. (if req.draft then s.form.fields.name.value else s.bot.name) .. "."
 			s.form, s.messages, s.text, s.bot = nil, nil, nil, nil
 			s.page = "home"
 			call(s, cx, { op = "list" })
 		elseif result.models then
 			s.models, s.page, s.manual = result.models, "models", s.text
-			edit(s, cx, "")
+			edit(s, "")
 		elseif result.question then
 			table.insert(s.messages, { role = "assistant", text = result.question })
 			s.question = result.question
-			edit(s, cx, "")
+			edit(s, "")
 		elseif result.draft then
-			s.form = settings.new(result.draft)
-			s.form.group = "Identity"
+			s.form = settings.new(result.draft, s.list)
+			s.form.group, s.form.interview = "Identity", req.op == "ai"
 			s.page, s.text, s.messages = "review", nil, nil
 		else
 			s.list, s.page, s.menu = result, "home", nil
 		end
+		if s.error and s.text then s.focusEntry = true end
 		cx:render()
 	end)
 	if not ok then s.busy, s.error = nil, tostring(err) end
 end
 
-local function showEditor(s, cx, row)
+local function showEditor(s, row)
 	s.editor, s.page = row, "field"
-	edit(s, cx, row.value)
+	edit(s, row.value)
 end
 
-local function apply(s, cx, value)
+local function apply(s, value)
 	local err, name = s.editor.apply(value)
 	if err then s.error = err; return end
 	local form = s.form
 	if name then
 		local entry = settings.entry(form, form.section, name)
 		if form.section == "projects" then entry.projectName = name end
-		showEditor(s, cx, entry)
+		showEditor(s, entry)
 		return
 	end
 	if s.editor.projectName then form.project = s.editor.projectName end
@@ -104,7 +115,12 @@ end
 local function action(s, act, value, cx)
 	s.notice, s.error = nil, nil
 	local i = tonumber(value or "")
-	if act == "home" or (act == "menuBack" and not s.menu.back) then
+	if act == "menuBack" and s.preview then
+		s.menu = s.preview.menu
+		edit(s, s.preview.text)
+		s.preview = nil
+	elseif act == "home" or (act == "menuBack" and not s.menu.back) then
+		s.preview = nil
 		s.form, s.editor, s.text, s.messages, s.bot, s.shortcut = nil, nil, nil, nil, nil, nil
 		call(s, cx, { op = "list" })
 	elseif act == "open" or act == "sessions" or act == "colleagues" then
@@ -131,17 +147,17 @@ local function action(s, act, value, cx)
 	elseif act == "ai" then
 		s.page, s.messages = "interview", {}
 		s.question = "What should your bot do? The host's default OMP model receives the interview. Leave out secrets."
-		edit(s, cx, "")
+		edit(s, "")
 	elseif act == "browse" then
 		local draft = s.form.draft
 		local link = s.form.fields.linkModels
 		call(s, cx, { op = "models", source = if draft.mode == "edit" then draft.source else nil, linkModels = link and link.value == "on" })
 	elseif act == "modelBack" then
 		s.page, s.models = "field", nil
-		edit(s, cx, s.manual)
+		edit(s, s.manual)
 		s.manual = nil
-	elseif act == "model" then
-		apply(s, cx, s.models[i])
+	elseif act == "model" or act == "inherit" then
+		apply(s, if act == "inherit" then "" else s.models[i])
 		s.models, s.manual = nil, nil
 	elseif act == "group" then
 		s.form.group, s.form.section, s.form.project = s.form.groups[i].name, nil, nil
@@ -153,7 +169,7 @@ local function action(s, act, value, cx)
 	elseif act == "add" then
 		local r = settings.entry(s.form, s.form.section)
 		r.nextStep = true
-		showEditor(s, cx, r)
+		showEditor(s, r)
 	elseif act == "field" or act == "remove" or act == "reset" then
 		local form = s.form
 		local row = settings.rows(form)[i]
@@ -161,26 +177,28 @@ local function action(s, act, value, cx)
 		elseif act == "reset" then row.apply(nil)
 		elseif row.target then form.section = row.target
 		elseif row.project then form.project = row.project
-		elseif row.editKey then showEditor(s, cx, settings.entry(form, form.section, row.editKey))
-		else showEditor(s, cx, row) end
+		else
+			form.returnRow = i
+			showEditor(s, if row.editKey then settings.entry(form, form.section, row.editKey) else row)
+		end
 	elseif act == "apply" and s.page == "interview" then
 		if not s.text:match("%S") then s.error = "Enter an answer first."; return end
 		local messages = s.messages
 		if #messages > 0 and messages[#messages].role == "user" then table.remove(messages) end
 		table.insert(messages, { role = "user", text = s.text })
 		call(s, cx, { op = "ai", messages = messages })
-	elseif act == "apply" or act == "inherit" then apply(s, cx, if act == "inherit" then "" else s.text)
+	elseif act == "apply" then apply(s, s.text)
 	elseif act == "cancelField" then s.page, s.text, s.editor = "review", nil, nil
 	elseif act == "save" then call(s, cx, { op = "save", draft = s.form.draft })
 	elseif act == "leave" then
-		if #settings.changes(s.form) > 0 then s.page = "discard" else action(s, "home", nil, cx) end
-	elseif act == "botMenu" then
-		if #settings.changes(s.form) > 0 then s.error = "Save or discard your edits before managing this bot." else s.page = "bot" end
+		if s.form.interview or #settings.changes(s.form) > 0 then s.page = "discard"
+		else action(s, "home", nil, cx) end
+	elseif act == "botMenu" then s.page = "bot"
 	elseif act == "check" then
-		local f = s.form.fields
-		if not f.name.value:match("%S") or not f.id.value:match("%S") then
-			action(s, "group", "1", cx)
-			s.error = "Enter a name and ID before saving."
+		local group, message = settings.problem(s.form)
+		if group then
+			s.form.group, s.form.section, s.form.project = group, nil, nil
+			s.error = message
 		else s.page = "check" end
 	elseif act == "newBot" or act == "archived" or act == "archive" or act == "review" then
 		s.page, s.text = act, nil
@@ -200,7 +218,14 @@ tern.block.define("manager", {
 		return s
 	end,
 	save = function() return { initialized = true } end,
-	view = view,
+	view = function(s, cx)
+		-- Focus only after the field exists, including views opened asynchronously.
+		if s.focusEntry then
+			cx:frame({ { "focus", entryId } })
+			s.focusEntry = nil
+		end
+		return view(s, cx)
+	end,
 	event = function(s, ev, cx)
 		if s.busy then return end
 		s.window = ev.window
@@ -218,7 +243,7 @@ tern.block.define("manager", {
 				if r then s.error = r.apply(if r.options then r.options[tonumber(ev.value)] else ev.value) end
 			end
 		elseif ev.ev == "select" and s.page == "models" then action(s, "model", ev.item:match("%d+$"), cx)
-		elseif s.text and ev.id == "main.entry" then
+		elseif s.text and ev.id == entryId then
 			if ev.ev == "focus" then cx:frame({ { "focus", ev.id } })
 			elseif ev.ev == "edit" then
 				local _, len = offset(s.text)
@@ -245,6 +270,19 @@ tern.block.define("manager", {
 		end
 		if not s.text then return false end
 		local name, pos = key.name, s.cursor
+		-- On Linux Ctrl+A can reach the block instead of Tern's native selection.
+		if name == "a" and (key.ctrl or key.meta) then
+			s.anchor, s.cursor = 0, select(2, offset(s.text))
+			return true
+		end
+		local insert = key.text and key.text ~= "" and not key.ctrl and not key.meta
+		if s.anchor then
+			s.anchor = nil
+			if name == "backspace" or name == "delete" or insert then
+				splice(s, 0, pos, if insert then key.text else "")
+				return true
+			end
+		end
 		local i = offset(s.text, pos)
 		local back = if pos > 0 then select(2, offset(s.text, pos - 1)) else 0
 		local nextPos = if i > #s.text then pos else pos + (if utf8.codepoint(s.text, i) > 65535 then 2 else 1)
@@ -262,7 +300,7 @@ tern.block.define("manager", {
 			elseif s.page == "menu" and (key.ctrl or not s.menu.input.multiline) then action(s, "menuApply", nil, cx)
 			elseif key.ctrl or (s.page == "field" and not s.editor.multiline) then action(s, "apply", nil, cx)
 			else splice(s, pos, pos, "\n") end
-		elseif key.text and key.text ~= "" and not key.ctrl and not key.meta then splice(s, pos, pos, key.text)
+		elseif insert then splice(s, pos, pos, key.text)
 		else return false end
 		return true
 	end,
