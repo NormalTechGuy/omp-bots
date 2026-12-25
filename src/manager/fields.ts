@@ -12,7 +12,7 @@ const list = (s: string) => s.split(",").map(x => x.trim()).filter(Boolean);
 export function portable(a: AgentConfig): AgentConfig {
 	const s = a.settings;
 	return {
-		name: a.name, instructions: a.instructions, model: a.model, thinking: a.thinking,
+		name: a.name, instructions: a.instructions, systemPrompt: a.systemPrompt, model: a.model, thinking: a.thinking,
 		projects: {}, preset: a.preset ?? "assisted", tools: a.tools,
 		context: a.context, observer: a.observer,
 		brain: a.brain && { ...a.brain, rerank: typeof a.brain.rerank === "object" ? { ...a.brain.rerank, modelDir: undefined } : a.brain.rerank },
@@ -34,6 +34,7 @@ export function fields(mode: Mode, id: string, a: AgentConfig, soul: string): Fi
 	if (mode === "edit") out[1]!.readonly = true;
 	add("instructions", "Role, personality and instructions", a.instructions, "Reusable in duplicates and templates. Keep private details out.", "multiline");
 	if (!template) add("soul", "Private SOUL", soul, "This bot only. Never duplicated or sent to the setup AI.", "multiline");
+	add("systemPrompt", "System prompt", a.systemPrompt ?? "append", "Append: add this identity to OMP's coding-agent prompt. Replace: send only this identity, without OMP's coding instructions.", "choice", ["append", "replace"]);
 	group = "Models";
 	add("model", "Provider/model", a.model, "Use a model ID from omp models, or leave blank for the profile default. For custom providers on a new bot, enable Link host models.yml in Models.");
 	if (!template && mode !== "edit") add("linkModels", "Link host models.yml", "off", "Shares the default profile's custom provider file, including any credentials in it. Only enable for trusted bots.", "choice", ["off", "on"]);
@@ -96,7 +97,8 @@ export function apply(base: AgentConfig, schema: Field[], submitted: Field[]) {
 	const id = get("id");
 	if (!schema.find(f => f.key === "id")?.readonly && (!/^[a-z][a-z0-9-]{0,63}$/.test(id) || /^(default|backups|bot-manager-panel|con|prn|aux|nul|com\d|lpt\d)$/.test(id))) throw new Error("Choose a non-reserved ID: start with a lowercase letter, then lowercase letters, digits or hyphens (64 max).");
 	if (!get("name") || /[\x00-\x1f]/.test(get("name"))) throw new Error("Enter a display name");
-	const a: AgentConfig = { ...base, name: get("name"), instructions: get("instructions") || undefined, model: get("model") || undefined, thinking: get("thinking") || undefined,
+	const a: AgentConfig = { ...base, name: get("name"), instructions: get("instructions") || undefined,
+		systemPrompt: get("systemPrompt") === "replace" ? "replace" : undefined, model: get("model") || undefined, thinking: get("thinking") || undefined,
 		preset: get("preset") as AgentConfig["preset"], tools: get("tools") ? list(get("tools")) : undefined };
 	if (a.preset === "custom" && !a.tools?.length) throw new Error("Choose at least one custom tool or use Conversation");
 	if (v.projects !== undefined) {

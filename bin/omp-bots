@@ -154,8 +154,17 @@ lease_held() { # sessionId -> 0 when a live omp process owns its lease
 # comments left out, and {{NAME}}, {{CONFIG}} and {{LIBRARY}} replaced
 # literally. The output is rewritten only when it changes, so its bytes (and
 # the provider's prompt cache over them) stay stable across launches.
+# With "systemPrompt": "replace" it goes to a file omp does not discover (a
+# discovered SYSTEM.md would also become the prompt of the bot's workers) and
+# `run` passes it as --system-prompt.
+prompt_mode=$(cfg '.agents[$a].systemPrompt // "append"')
+case "$prompt_mode" in
+append) identity_file="$agent_dir/APPEND_SYSTEM.md" stale_identity="$agent_dir/BOT_SYSTEM.md" ;;
+replace) identity_file="$agent_dir/BOT_SYSTEM.md" stale_identity="$agent_dir/APPEND_SYSTEM.md" ;;
+*) die "agent '$agent': systemPrompt must be \"append\" or \"replace\", not \"$prompt_mode\"" ;;
+esac
 render_identity() {
-	local tpl="$SHARE/agents/$template/APPEND_SYSTEM.md.tpl" out="$agent_dir/APPEND_SYSTEM.md" soul="" tmp
+	local tpl="$SHARE/agents/$template/APPEND_SYSTEM.md.tpl" out="$identity_file" soul="" tmp
 	[ -f "$tpl" ] || return 0
 	if [ ! -f "$soul_file" ] && [ -f "$soul_template" ]; then
 		mkdir -p "$library_dir" && cp "$soul_template" "$soul_file" ||
@@ -163,7 +172,8 @@ render_identity() {
 	fi
 	if [ -f "$soul_file" ]; then soul=$soul_file; elif [ -f "$soul_template" ]; then soul=$soul_template; fi
 	mkdir -p "$agent_dir"
-	tmp=$(mktemp "$agent_dir/.APPEND_SYSTEM.md.XXXXXX")
+	rm -f "$stale_identity"
+	tmp=$(mktemp "$agent_dir/.identity.XXXXXX")
 	NAME="$name" CONFIG_PATH="$CONFIG" LIBRARY="$library_dir" SOUL_FILE="$soul" awk '
 		function rep(s, k, v,   out, i) {
 			out = ""
@@ -224,7 +234,7 @@ use)
 	echo "$name now opens project $project ($pdir)"; exit 0 ;;
 render)
 	[ -f "$SHARE/agents/$template/APPEND_SYSTEM.md.tpl" ] || die "no identity template at $SHARE/agents/$template/APPEND_SYSTEM.md.tpl"
-	render_identity; echo "rendered $agent_dir/APPEND_SYSTEM.md"; exit 0 ;;
+	render_identity; echo "rendered $identity_file"; exit 0 ;;
 doctor)
 	passed=0 failed=0
 	ok() { ((++passed)); printf '  ok    %s\n' "$*"; }
@@ -328,6 +338,10 @@ if [ "$(cfg '.agents[$a].settings != null')" = true ]; then
 	cfg '.agents[$a].settings' > "$overlay"
 	mv "$overlay" "$sdir/settings.yml"
 	args+=(--config "$sdir/settings.yml")
+fi
+if [ "$prompt_mode" = replace ]; then
+	[ -s "$identity_file" ] || die "agent '$agent' replaces the system prompt but has no rendered identity (template '$template')"
+	args+=(--system-prompt "$identity_file")
 fi
 [ -n "$model" ] && args+=(--model "$model")
 [ -n "$thinking" ] && args+=(--thinking "$thinking")

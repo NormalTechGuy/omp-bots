@@ -45,6 +45,7 @@ That’s a resumed conversation, not a test of background note-taking. To try a 
 | Inspect notes, tune recall or use Obsidian | [Memory](docs/memory.md) |
 | Resume work, run parallel chats or start privately | [Sessions](docs/sessions.md) |
 | Share findings or contact a running bot | [Teams](docs/teams.md) |
+| Use a bot as the backend of your own application | [External applications](docs/external-apps.md) |
 | Configure models, permissions, projects and defaults | [Configuration](docs/configuration.md) |
 | Diagnose a problem | [Troubleshooting](docs/troubleshooting.md) |
 
@@ -62,7 +63,7 @@ bun scripts/replay-session.ts /path/to/session.jsonl   # compare prompt-cache co
 ```
 
 Live tests against a real model run on a separate profile: `tests/live/smoke.py`,
-`tests/memory-eval/`, `tests/behavior/`. Set `OMP_BOTS_TRACE=/path/to/trace.log` for a per-hook trace.
+`tests/memory-eval/`, `tests/behavior/`, and in a throwaway home directory: `tests/live/external-app.ts`. Set `OMP_BOTS_TRACE=/path/to/trace.log` for a per-hook trace.
 
 ## License
 

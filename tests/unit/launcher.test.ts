@@ -417,6 +417,49 @@ describe("omp-bots render", () => {
 		expect(out).toContain(fx.config);
 	});
 
+	test("a bot can replace the system prompt; workers never see the file and switching back restores the default", () => {
+		fx = makeFixture({ template: "You are {{NAME}}.\n" });
+		const profile = path.join(fx.home, ".omp/profiles/pm-test/agent");
+		const set = (systemPrompt?: string) => {
+			const cfg = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+			cfg.agents.pm.systemPrompt = systemPrompt;
+			fs.writeFileSync(fx.config, JSON.stringify(cfg));
+		};
+		expect(launcher(fx, ["run"]).status).toBe(0);
+		expect(fx.agentRuns().at(-1)!.argv).not.toContain("--system-prompt");
+		expect(fs.readdirSync(profile)).toEqual(["APPEND_SYSTEM.md"]);
+
+		set("replace");
+		expect(launcher(fx, ["run", "--", "--mode", "rpc"]).status).toBe(0);
+		const { argv } = fx.agentRuns().at(-1)!;
+		const file = argv[argv.indexOf("--system-prompt") + 1]!;
+		expect(fs.readFileSync(file, "utf8")).toBe("You are PM.\n");
+		expect(argv.slice(-2)).toEqual(["--mode", "rpc"]);
+		// omp gives a discovered SYSTEM.md or APPEND_SYSTEM.md to other sessions of the profile too.
+		expect(fs.readdirSync(profile)).toEqual(["BOT_SYSTEM.md"]);
+
+		set("append");
+		expect(launcher(fx, ["run"]).status).toBe(0);
+		expect(fx.agentRuns().at(-1)!.argv).not.toContain("--system-prompt");
+		expect(fs.readdirSync(profile)).toEqual(["APPEND_SYSTEM.md"]);
+
+		set("only");
+		const bad = launcher(fx, ["run"]);
+		expect(bad.status).toBe(1);
+		expect(bad.stderr).toContain('systemPrompt must be "append" or "replace"');
+	});
+
+	test("replacing the prompt without an identity fails instead of launching the default prompt", () => {
+		fx = makeFixture();
+		const cfg = JSON.parse(fs.readFileSync(fx.config, "utf8"));
+		cfg.agents.pm.systemPrompt = "replace";
+		fs.writeFileSync(fx.config, JSON.stringify(cfg));
+		const res = launcher(fx, ["run"]);
+		expect(res.status).toBe(1);
+		expect(res.stderr).toContain("no rendered identity");
+		expect(fx.agentRuns()).toEqual([]);
+	});
+
 	test("fails clearly when the agent has no template", () => {
 		fx = makeFixture();
 		const res = launcher(fx, ["render"]);

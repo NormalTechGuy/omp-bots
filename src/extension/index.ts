@@ -27,6 +27,7 @@ import { registerBots } from "../manager/terminal";
 import { allowedTools } from "../manager/policy";
 import { foldDigest, handoffText } from "./handoff";
 import { buildRulesBlock } from "./rules";
+import { IDENTITY_FILE, replaceSystemPrompt } from "./system-prompt";
 import { directory, resolveContextRef, scopedIdentity, withDirectory } from "../sessions/awareness";
 import { colleagues, type Colleague } from "../sessions/colleagues";
 import { AlreadyOpen, assertAvailable, attachChat, idFromFile, releaseChat, scopeFor, session, updateChat } from "../sessions/registry";
@@ -76,6 +77,8 @@ interface Runtime {
 	observer: Observer;
 	/** Rules block frozen at session start (byte-stable for the prompt cache). */
 	rules: string;
+	/** Rendered identity that replaces omp's system prompt (`systemPrompt: "replace"`), frozen like the rules. */
+	identity?: string;
 	sessionId: string;
 	lastActivityAt: number;
 	idleTimer?: unknown;
@@ -319,6 +322,7 @@ export default function ompBots(pi: ExtensionAPI) {
 			});
 			const ownerLibrary = chat.scope ? new Library({ root: base.libraryRoot, stateDir: base.stateDir }) : lib;
 			rt = { id, chat, advertised: new Map(), ephemeral, lib, memory, index, service, observer, rules: buildRulesBlock(id, ownerLibrary), sessionId: sid, lastActivityAt: Date.now() };
+			if (id.agent.systemPrompt === "replace") rt.identity = readText(path.join(id.profileDir, IDENTITY_FILE));
 			rt.reconciled = service.reconcile().catch((err: unknown) => ctx.ui?.notify?.(`omp-bots: indexing failed: ${String(err)}`, "warning"));
 			return rt;
 		} catch (err) {
@@ -571,7 +575,8 @@ export default function ompBots(pi: ExtensionAPI) {
 			blocks.push(`The owner's Inbox note (${inboxRel}) has new text since you last saw it; treat it as written by the owner:\n\n${inbox.body.trim()}`);
 			fs.writeFileSync(seenFile, inbox.hash, { mode: 0o600 });
 		}
-		const systemPrompt = r.rules ? [...event.systemPrompt, r.rules] : undefined;
+		const base = r.identity ? replaceSystemPrompt(event.systemPrompt, r.identity) : event.systemPrompt;
+		const systemPrompt = r.rules ? [...base, r.rules] : r.identity ? base : undefined;
 		const message = blocks.length
 			? { customType: RECALL_TYPE, content: blocks.join("\n\n"), display: false, attribution: "agent" as const }
 			: undefined;

@@ -18,6 +18,8 @@ All three interfaces edit the catalog on the host. Changes apply on the next lau
 
 - **From template → Project Manager** starts an editable planning bot with Assisted access. You can use it without creating a project. [Work through a release plan](examples.md#project-manager-plan-a-print-release).
 
+- **From template → Personal Assistant** starts an everyday assistant without OMP's coding prompt. Its tools are web search and memory. [Add more by name](personality.md#reuse-the-role).
+
 ![The OMP picker for creating a bot](images/omp-create.png)
 
 Try the [Aster tutorial](getting-started.md) for every prompt. The shell uses numbered choices. In OMP use the arrows and Enter; follow the submit shortcut in text editors. For an interview, describe the job without credentials or sensitive examples. The interview drafts the role, not your permission policy.

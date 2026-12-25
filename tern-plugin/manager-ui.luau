@@ -252,7 +252,10 @@ local function view(s, cx)
 		add(muted("Describe the role to OMP or choose the settings yourself. Review before saving."))
 		if #s.list.templates > 0 then add(ui.rule("From template")) end
 		for i, item in s.list.templates do
-			add(row(item.name, if item.id == "builtin:pm" then "Built in · Plans, decisions and progress" else item.id, { button("Use template", "fromTemplate=" .. i, "plus") }))
+			local about = if item.id == "builtin:pm" then "Built in · Plans, decisions and progress"
+				elseif item.id == "builtin:assistant" then "Built in · Everyday help, no coding prompt"
+				else item.id
+			add(row(item.name, about, { button("Use template", "fromTemplate=" .. i, "plus") }))
 		end
 		local heading = false
 		for i, b in s.list.bots do

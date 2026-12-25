@@ -46,6 +46,7 @@ This is a **complete file for a fresh installation**, not a patch to paste over 
 | `agents.<id>.context`, `.observer`, `.brain` | Tuning for the context engine, note-taker and search; defaults in [types.ts](../src/core/types.ts) |
 | `templates` | Named, reusable manager definitions, keyed by template ID; not the installed `template` directory |
 | `agents.<id>.instructions` | Reusable role text, separate from private SOUL |
+| `agents.<id>.systemPrompt` | `append` (default) adds the identity to OMP's coding-agent prompt. `replace` sends the identity [instead of it](personality.md#replace-omps-prompt) |
 | `agents.<id>.archived` | Hide from active bots without deleting data |
 | `agents.<id>.cwd` | Working directory when no project is selected; otherwise a dedicated state workspace is used if omitted |
 | `agents.<id>.preset`, `.tools` | Access policy and custom tool name array |

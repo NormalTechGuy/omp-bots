@@ -78,6 +78,26 @@ test("the built-in PM is opt-in, editable and independent of a saved pm template
 	expect(role(pm.id)).toContain("project manager");
 });
 
+test("the built-in assistant replaces omp's prompt, lists its tools and keeps both through edits and copies", () => {
+	const draft = api({ op: "draft", mode: "fromTemplate", source: "builtin:assistant" }).draft!;
+	api({ op: "save", draft: fill(draft, { id: "ada", name: "Ada" }) });
+	const saved = () => JSON.parse(fs.readFileSync(fx.config, "utf8")).agents;
+	expect(saved().ada).toMatchObject({ systemPrompt: "replace", preset: "custom", template: "general" });
+	expect(allowedTools(saved().ada)).not.toEqual(expect.arrayContaining([expect.stringMatching(/^(bash|edit|eval|task)$/)]));
+	expect(run(["run", "--agent", "ada"]).status).toBe(0);
+	const { argv } = fx.agentRuns().at(-1)!;
+	const prompt = fs.readFileSync(argv[argv.indexOf("--system-prompt") + 1]!, "utf8");
+	expect(prompt).toStartWith("You are Ada");
+	expect(prompt).toContain("everyday life");
+	const copy = api({ op: "draft", mode: "duplicate", source: "ada" }).draft!;
+	api({ op: "save", draft: fill(copy, { id: "bea" }) });
+	expect(saved().bea.systemPrompt).toBe("replace");
+	const edit = api({ op: "draft", mode: "edit", source: "bea" }).draft!;
+	api({ op: "save", draft: fill(edit, { systemPrompt: "append" }) });
+	expect(saved().bea).not.toHaveProperty("systemPrompt");
+	expect(saved().ada.systemPrompt).toBe("replace");
+});
+
 test("duplicates and reusable templates project public fields without copying SOUL, secrets, workspace, memory or session pointers", () => {
 	create();
 	run(["run"]);

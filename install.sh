@@ -163,7 +163,7 @@ if [ "${needs% *}" = true ] || [ $with_model = 1 ]; then with_reranker=1; fi
 
 say "application files -> $SHARE"
 act mkdir -p "$SHARE"
-act rsync -a --delete --exclude .git --exclude /tests --exclude /docs --exclude node_modules --exclude /models "$REPO/" "$SHARE/"
+act rsync -a --delete --exclude .git --exclude /tests --exclude /docs --exclude /examples --exclude node_modules --exclude /models "$REPO/" "$SHARE/"
 act mkdir -p "$BIN_DIR"
 act ln -sfn "$SHARE/bin/omp-bots" "$BIN_DIR/omp-bots"
 manager_link=$HOME/.omp/agent/extensions/omp-bots-manager.ts
@@ -235,7 +235,7 @@ for agent in "${only[@]}"; do
 
 	# Identity, rendered by the launcher from agents/<template>/APPEND_SYSTEM.md.tpl.
 	if [ -f "$tdir/APPEND_SYSTEM.md.tpl" ]; then
-		if [ $dry = 1 ]; then note "would render $adir/APPEND_SYSTEM.md (omp-bots render --agent $agent)"
+		if [ $dry = 1 ]; then note "would render the identity in $adir (omp-bots render --agent $agent)"
 		else OMP_BOTS_CONFIG="$CONFIG" OMP_BOTS_SHARE="$SHARE" "$SHARE/bin/omp-bots" render --agent "$agent" >/dev/null ||
 			warn "could not render the identity for '$agent'"; fi
 	fi

@@ -95,3 +95,19 @@ Installs add settings a profile lacks but never change ones it has (an agent may
 a tool or settings change mid-conversation re-sends the whole prompt). The fixed system-prompt
 block (owner additions, project rule files) is frozen per conversation. A live agent switches to a
 new version only at its next start.
+
+## D8. External applications use omp's RPC mode; omp-bots adds no server or protocol
+
+An application starts `omp-bots run --agent ID --session SID -- --mode rpc` and speaks omp's own
+RPC protocol, with omp's TypeScript, Python, Go or Rust client. Checked live on omp 19.8.9
+(`tests/live/external-app.ts`): streaming, images both ways, host tools, cancellation, recovery
+after SIGKILL, parallel users and messages between two headless bots all worked without a change
+to omp-bots. An HTTP service, a tool bridge or a message broker would repeat what is there.
+
+The one addition is `systemPrompt: "replace"`. omp's `SYSTEM.md` and `--system-prompt` swap only the
+first prompt block: a footer with coding rules still follows, and a discovered `SYSTEM.md` also
+becomes the prompt of the bot's workers. Only the SDK can replace everything, and using it would
+mean hosting the agent loop here. So the launcher passes the identity with `--system-prompt` and the
+extension drops omp's other blocks through `before_agent_start`, whose result omp treats as the
+complete prompt. omp does not run that hook for a turn started by a peer message, so a fresh
+process woken that way sends the footer until its first prompt.

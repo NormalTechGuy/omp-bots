@@ -23,6 +23,8 @@ export interface AgentConfig {
 	cwd?: string;
 	/** Reusable instructions. Private additions live in the individual SOUL file. */
 	instructions?: string;
+	/** `append` (default) adds the identity to omp's coding prompt; `replace` sends the identity instead of it. */
+	systemPrompt?: "append" | "replace";
 	preset?: "conversation" | "read-only" | "assisted" | "autonomous" | "custom";
 	tools?: string[];
 	/** OMP launch overlay, separate from the owner's profile settings. */
